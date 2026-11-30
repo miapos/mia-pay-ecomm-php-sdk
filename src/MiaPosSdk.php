@@ -27,6 +27,14 @@ class MiaPosSdk
     ];
 
     /**
+     * Fields every callback result carries. Without them the signed values could be moved between
+     * the optional fields of another genuine result, so a result missing any of them is refused.
+     */
+    const REQUIRED_RESULT_FIELDS = [
+        'terminalId', 'orderId', 'paymentId', 'status', 'amount', 'currency'
+    ];
+
+    /**
      * @var MiaPosSdk|null Singleton instance of the SDK
      */
     private static $instance = null;
@@ -180,17 +188,20 @@ class MiaPosSdk
      *
      * Only the fields in SIGNED_RESULT_FIELDS are accepted, and no value may contain ';'. Otherwise
      * extra fields or a value split across fields could rebuild the string of another genuine result.
-     * A field that is absent or null is left out, as MIA POS does when it signs.
+     * The fields in REQUIRED_RESULT_FIELDS must be present and not empty. An optional field that is
+     * absent or null is left out, as MIA POS does when it signs.
      *
      * A valid signature does not prove that the payment belongs to your shop: one signing key serves
      * all merchants of the bank. Compare paymentId and terminalId with your order and confirm the
      * payment with getPaymentStatus() before you ship.
      *
-     * @param array $result_data A set of data received when receiving the payment status or when receiving the payment result on callbackUrl
+     * @param array $result_data The `result` object of a callback received on callbackUrl. The response
+     *                           of getPaymentStatus() is not signed and is not meant for this method.
      *
      * @return string Generated string for the data set, for signature verification.
      *
-     * @throws ValidationException If the result data is invalid, has a field MIA POS does not sign or a value with ';'.
+     * @throws ValidationException If the result data is invalid, has a field MIA POS does not sign,
+     *                             a value with ';' or misses a required field.
      */
     public function formSignStringByResult($result_data)
     {
@@ -209,6 +220,20 @@ class MiaPosSdk
             throw new ValidationException(
                 'Result data has fields that MIA POS does not sign or values that cannot be signed: ' . implode(', ', $invalidFields),
                 $invalidFields
+            );
+        }
+
+        $missingFields = [];
+        foreach (self::REQUIRED_RESULT_FIELDS as $field) {
+            if (!isset($result_data[$field]) || (string)$result_data[$field] === '') {
+                $missingFields[] = $field;
+            }
+        }
+
+        if (!empty($missingFields)) {
+            throw new ValidationException(
+                'Result data misses required fields: ' . implode(', ', $missingFields),
+                $missingFields
             );
         }
 
