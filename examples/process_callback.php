@@ -25,8 +25,8 @@ $jsonInput = <<<JSON
 JSON;
 
 $baseUrl = 'https://ecomm-test.miapos.md/'; // Mia POS API URL
-$merchantId = '128';    // Replace with your Merchant ID
-$secretKey = '1GraPpLIYafez9aD';      // Replace with your Secret Key
+$merchantId = 'YOUR_MERCHANT_ID'; // Replace with your Merchant ID
+$secretKey = 'YOUR_SECRET_KEY';   // Replace with your Secret Key; keep it out of source control
 $terminalId = 'TRMW0001'; // Replace with your Terminal ID
 
 // The order as stored in your database when the payment was created (replace with your lookup)
@@ -55,10 +55,8 @@ try {
     }
 
     // Step 3: Form the signature string from the result.
-    // Throws ValidationException for a field MIA POS does not sign or a value with ';'.
+    // Throws ValidationException for a field MIA POS does not sign, a value with ';' or a missing required field.
     $signString = $sdk->formSignStringByResult($result);
-
-    echo "Callback sign string for verify: $signString\n";
 
     // Step 4: Verify the signature (a ClientApiException here means the public key could not be fetched: answer HTTP 503)
     if (!$sdk->verifySignature($signString, $signature)) {
@@ -97,7 +95,7 @@ try {
         && $payment['terminalId'] === $terminalId
         && (string)$payment['orderId'] === $order['orderId']
         && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$order['amount'], 2, '.', '')
-        && $payment['currency'] === $order['currency'];
+        && strtoupper($payment['currency']) === strtoupper($order['currency']);
 
     if ($confirmed) {
         // Lock the order row first: the callback and the client's return can arrive at the same time
@@ -106,13 +104,17 @@ try {
         echo "Payment not confirmed by the API: order unchanged\n"; // log it, answer HTTP 200
     }
 } catch (ValidationException $e) {
-    // Error in input validation: answer HTTP 400
-    echo "Validation Error: " . $e->getMessage() . "\n";
+    // Invalid callback: answer HTTP 400. The message can quote the request, so it is not logged or echoed.
+    error_log('Mia POS example: callback refused: invalid result data');
+    echo "Invalid callback.\n";
 } catch (ClientApiException $e) {
-    // API-related error: answer HTTP 503 so that MIA POS retries
-    echo "API Error: " . $e->getMessage() . "\n";
+    // API-related error: answer HTTP 503 so that MIA POS retries. The message can hold the API URL and
+    // response: keep it in your log only.
+    error_log('Mia POS example: API error: ' . $e->getMessage());
+    echo "The payment service is not available.\n";
 } catch (Exception $e) {
-    // Other errors
-    echo "Error: " . $e->getMessage() . "\n";
+    // Other errors: answer HTTP 500
+    error_log('Mia POS example: error: ' . $e->getMessage());
+    echo "The callback could not be processed.\n";
 }
 die;
