@@ -27,6 +27,15 @@ JSON;
 $baseUrl = 'https://ecomm-test.miapos.md/'; // Mia POS API URL
 $merchantId = '128';    // Replace with your Merchant ID
 $secretKey = '1GraPpLIYafez9aD';      // Replace with your Secret Key
+$terminalId = 'TRMW0001'; // Replace with your Terminal ID
+
+// The order as stored in your database when the payment was created (replace with your lookup)
+$order = [
+    'orderId' => '108',
+    'paymentId' => '2a663962-c954-4984-90e5-1d24c3305f7b',
+    'amount' => 1775.00,
+    'currency' => 'MDL',
+];
 
 try {
     // Step 1: Initialize the SDK
@@ -45,24 +54,62 @@ try {
         throw new ValidationException('Missing result or signature in callback data.');
     }
 
-    // Step 3: Form the signature string from the result
+    // Step 3: Form the signature string from the result.
+    // Throws ValidationException for a field MIA POS does not sign or a value with ';'.
     $signString = $sdk->formSignStringByResult($result);
 
     echo "Callback sign string for verify: $signString\n";
 
-    // Step 4: Verify the signature
-    $isSignatureValid = $sdk->verifySignature($signString, $signature);
+    // Step 4: Verify the signature (a ClientApiException here means the public key could not be fetched: answer HTTP 503)
+    if (!$sdk->verifySignature($signString, $signature)) {
+        echo "Signature verification: INVALID\n"; // answer HTTP 400
+        die;
+    }
+    echo "Signature verification: VALID\n";
 
-    if ($isSignatureValid) {
-        echo "Signature verification: VALID\n";
+    // Step 5: One key signs the callbacks of all merchants of the bank, so a valid signature does not
+    // prove the payment is yours. It must be the payment you created for this order, on your terminal.
+    if (!isset($result['paymentId'], $result['terminalId'])
+        || strtolower($result['paymentId']) !== strtolower($order['paymentId'])
+        || $result['terminalId'] !== $terminalId) {
+        echo "Callback is not for this order's payment: ignored\n"; // answer HTTP 400, order unchanged
+        die;
+    }
+
+    if (!isset($result['status']) || $result['status'] !== 'SUCCESS') {
+        echo "Payment is not successful: nothing to ship\n";
+        die;
+    }
+
+    // Step 6: Before shipping, confirm the payment with the API. It answers only your own payments.
+    // If the API cannot be reached, answer HTTP 503: MIA POS sends the callback again later.
+    $payment = $sdk->getPaymentStatus($order['paymentId']);
+
+    $apiStatus = isset($payment['status']) ? $payment['status'] : '';
+    if (!in_array($apiStatus, ['SUCCESS', 'FAILED', 'DECLINED', 'EXPIRED'], true)) {
+        echo "Payment not finished in MIA POS yet\n"; // answer HTTP 503, MIA POS retries
+        die;
+    }
+
+    $confirmed = isset($payment['paymentId'], $payment['status'], $payment['terminalId'], $payment['orderId'], $payment['amount'], $payment['currency'])
+        && strtolower($payment['paymentId']) === strtolower($order['paymentId'])
+        && $payment['status'] === 'SUCCESS'
+        && $payment['terminalId'] === $terminalId
+        && (string)$payment['orderId'] === $order['orderId']
+        && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$order['amount'], 2, '.', '')
+        && $payment['currency'] === $order['currency'];
+
+    if ($confirmed) {
+        // Lock the order row first: the callback and the client's return can arrive at the same time
+        echo "Payment confirmed: mark the order paid if it still waits for payment\n";
     } else {
-        echo "Signature verification: INVALID\n";
+        echo "Payment not confirmed by the API: order unchanged\n"; // log it, answer HTTP 200
     }
 } catch (ValidationException $e) {
-    // Error in input validation
+    // Error in input validation: answer HTTP 400
     echo "Validation Error: " . $e->getMessage() . "\n";
 } catch (ClientApiException $e) {
-    // API-related error
+    // API-related error: answer HTTP 503 so that MIA POS retries
     echo "API Error: " . $e->getMessage() . "\n";
 } catch (Exception $e) {
     // Other errors

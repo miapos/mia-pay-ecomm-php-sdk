@@ -80,6 +80,10 @@ $secretKey = 'cheia_secretă';
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
+// Token aleatoriu pentru URL-urile de revenire: îl primește înapoi doar clientul care a inițiat plata
+// (random_bytes cere PHP 7; pe PHP 5.6 folosiți bin2hex(openssl_random_pseudo_bytes(16)))
+$returnToken = bin2hex(random_bytes(16));
+
 $paymentData = [
     'terminalId' => 'TE0001',
     'orderId' => 'comanda12345',
@@ -88,8 +92,8 @@ $paymentData = [
     'language' => 'ro',
     'payDescription' => 'Plată pentru comanda #12345',
     'callbackUrl' => 'http://callback_url_dvs',
-    'successUrl' => 'http://success_url_dvs',
-    'failUrl' => 'http://fail_url_dvs',
+    'successUrl' => 'http://success_url_dvs?orderId=comanda12345&token=' . $returnToken,
+    'failUrl' => 'http://fail_url_dvs?orderId=comanda12345&token=' . $returnToken,
     'directRedirect' => false, // Opțional. Doar QR. Dacă true, utilizatorii mobili sunt redirecționați automat către aplicația bancară.
 ];
 
@@ -98,7 +102,7 @@ $response = $sdk->createPayment($paymentData);
 $paymentId = $response['paymentId'];
 $checkoutPage = $response['checkoutPage'];
 
-// Salvați $paymentId în baza de date și redirecționați clientul la $checkoutPage
+// Salvați $paymentId și $returnToken împreună cu comanda și redirecționați clientul la $checkoutPage
 header("Location: $checkoutPage");
 ```
 
@@ -110,7 +114,7 @@ header("Location: $checkoutPage");
 
 Când plata eșuează, clientul va fi redirecționat către `failUrl` specificat în timpul înregistrării plății. Parametrii cererii vor include aceleași date transmise în timpul înregistrării plății, cum ar fi `orderId`.
 
-Utilizați `orderId` pentru a prelua `paymentId` corespunzător din baza de date, apoi folosiți SDK-ul pentru a verifica starea plății. În funcție de status, afișați clientului mesajul corespunzător.
+Oricine poate deschide acest URL, deci nu vă bazați pe parametrii lui: verificați tokenul adăugat în URL, apoi cereți API-ului statusul plății salvate pentru comandă. Modificați comanda doar cât timp așteaptă plata și doar după răspunsul API-ului. Dacă API-ul nu răspunde sau statusul este necunoscut, lăsați comanda neschimbată.
 
 Exemplu:
 
@@ -118,6 +122,7 @@ Exemplu:
 require_once __DIR__ . '/src/MiaPosSdk.php';
 
 use Finergy\MiaPosSdk\MiaPosSdk;
+use Finergy\MiaPosSdk\Exceptions\ClientApiException;
 
 $baseUrl = 'https://ecomm-test.miapos.md/';
 $merchantId = 'merchantul_dvs';
@@ -125,19 +130,27 @@ $secretKey = 'cheia_secretă';
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
-// Preluați orderId din parametrii cererii
-$orderId = $_GET['orderId'];
+// Găsiți comanda cu paymentId și tokenul salvate pentru ea
+$order = getOrderFromDatabase(isset($_GET['orderId']) ? (string)$_GET['orderId'] : '');
+$token = isset($_GET['token']) && is_string($_GET['token']) ? $_GET['token'] : '';
 
-// Găsiți paymentId în baza de date utilizând orderId
-$paymentId = getPaymentIdFromDatabase($orderId);
+if (!$order || $token === '' || !hash_equals($order['returnToken'], $token)) {
+    exit('Invalid request');
+}
 
-$response = $sdk->getPaymentStatus($paymentId);
+try {
+    $payment = $sdk->getPaymentStatus($order['paymentId']);
+} catch (ClientApiException $e) {
+    exit('Plata nu a putut fi verificată încă. Reîncărcați pagina mai târziu.');
+}
 
-if ($response['status'] === 'FAILED') {
+$status = isset($payment['status']) ? $payment['status'] : '';
+if (in_array($status, ['FAILED', 'DECLINED', 'EXPIRED'], true)) {
     echo "Plata a eșuat. Încercați din nou.";
+    // Dacă comanda încă așteaptă plata, marcați-o ca eșuată
 } else {
-    echo "Plata a fost efectuată cu succes!";
-    // Actualizați starea comenzii în baza de date
+    echo "Plata este în curs de procesare.";
+    // O plată reușită se confirmă ca pe successUrl (secțiunea 3)
 }
 ```
 
@@ -147,32 +160,28 @@ if ($response['status'] === 'FAILED') {
 
 Când plata reușește, clientul va fi redirecționat către `successUrl`. Parametrii cererii vor include aceleași date transmise în timpul înregistrării plății, cum ar fi `orderId`.
 
-Utilizați `orderId` pentru a prelua `paymentId` corespunzător din baza de date, apoi folosiți SDK-ul pentru a verifica starea plății.
+Verificați tokenul și obțineți statusul plății ca în secțiunea 2. Marcați comanda ca achitată doar când răspunsul API-ului corespunde comenzii, cum verifică `isPaymentConfirmed()` mai jos; callback-ul (secțiunea 4) folosește aceeași verificare.
 
 Exemplu:
 
 ```php
-require_once __DIR__ . '/src/MiaPosSdk.php';
+// Tokenul este verificat și $payment = $sdk->getPaymentStatus($order['paymentId']) este obținut ca în secțiunea 2
+$terminalId = 'terminalul_dvs';
 
-use Finergy\MiaPosSdk\MiaPosSdk;
+function isPaymentConfirmed($payment, $order, $terminalId)
+{
+    return isset($payment['status'], $payment['paymentId'], $payment['terminalId'], $payment['orderId'], $payment['amount'], $payment['currency'])
+        && $payment['status'] === 'SUCCESS'
+        && $payment['paymentId'] === $order['paymentId']
+        && $payment['terminalId'] === $terminalId
+        && (string)$payment['orderId'] === (string)$order['id']
+        && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$order['amount'], 2, '.', '')
+        && $payment['currency'] === $order['currency'];
+}
 
-$baseUrl = 'https://ecomm-test.miapos.md/';
-$merchantId = 'merchantul_dvs';
-$secretKey = 'cheia_secretă';
-
-$sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
-
-// Preluați orderId din parametrii cererii
-$orderId = $_GET['orderId'];
-
-// Găsiți paymentId în baza de date utilizând orderId
-$paymentId = getPaymentIdFromDatabase($orderId);
-
-$response = $sdk->getPaymentStatus($paymentId);
-
-if ($response['status'] === 'SUCCESS') {
-    echo "Plata a fost efectuată cu succes! Order ID: " . $response['orderId'];
-    // Actualizați starea comenzii în baza de date
+if (isPaymentConfirmed($payment, $order, $terminalId)) {
+    echo "Plata a fost efectuată cu succes! Order ID: " . $payment['orderId'];
+    // Marcați comanda ca achitată dacă încă așteaptă plata (blocați mai întâi rândul comenzii, vezi secțiunea 4)
 } else {
     echo "Plata nu a putut fi verificată. Contactați suportul.";
 }
@@ -184,16 +193,26 @@ if ($response['status'] === 'SUCCESS') {
 
 După finalizarea plății, sistemul MIA POS va trimite un callback semnat către `callbackUrl`. Utilizați SDK-ul pentru a verifica semnătura și pentru a procesa datele din callback.
 
+Aceeași cheie semnează callback-urile tuturor comercianților băncii, deci o semnătură validă nu dovedește că plata este a dvs. Înainte de a livra comanda:
+
+1. `formSignStringByResult()` acceptă doar câmpurile semnate de MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`) și aruncă `ValidationException` pentru orice alt câmp sau pentru o valoare cu `;`. Nu folosiți `;` în `orderId`.
+2. `paymentId` din callback trebuie să fie cel salvat pentru comandă, iar `terminalId` trebuie să fie terminalul dvs.
+3. Confirmați plata cu `getPaymentStatus()`: status `SUCCESS`, același `paymentId`, `terminalId`, `orderId`, aceeași sumă și valută ca în comandă. Dacă API-ul nu răspunde sau nu arată încă plata ca finalizată (`CREATED`, `PENDING`), întoarceți HTTP 503, iar MIA POS va retrimite callback-ul mai târziu.
+4. Marcați comanda ca achitată doar cât timp așteaptă plata și sub un lock pe comandă: callback-ul și revenirea clientului pot sosi în același timp.
+
 Exemplu:
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
 
 use Finergy\MiaPosSdk\MiaPosSdk;
+use Finergy\MiaPosSdk\Exceptions\ValidationException;
+use Finergy\MiaPosSdk\Exceptions\ClientApiException;
 
 $baseUrl = 'https://ecomm-test.miapos.md/';
 $merchantId = 'merchantul_dvs';
 $secretKey = 'cheia_secretă';
+$terminalId = 'terminalul_dvs';
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
@@ -204,15 +223,46 @@ $callbackData = json_decode($inputJson, true);
 $result = $callbackData['result'];
 $signature = $callbackData['signature'];
 
-$signString = $sdk->formSignStringByResult($result);
-$isValidSignature = $sdk->verifySignature($signString, $signature);
-
-if ($isValidSignature) {
-    echo "Callback verificat cu succes!";
-    // Actualizați starea comenzii în baza de date pe baza $result['status']
-} else {
-    echo "Semnătura callback-ului este invalidă!";
+try {
+    $signString = $sdk->formSignStringByResult($result);
+    $isValidSignature = $sdk->verifySignature($signString, $signature);
+} catch (ValidationException $e) {
+    $isValidSignature = false;
+} catch (ClientApiException $e) {
+    http_response_code(503); // public key not available, MIA POS will retry
+    exit('Retry later');
 }
+
+// Preluați comanda și paymentId salvat pentru ea
+$order = getOrderFromDatabase($result['orderId']);
+
+if (!$isValidSignature || !$order
+    || $result['paymentId'] !== $order['paymentId']
+    || $result['terminalId'] !== $terminalId) {
+    http_response_code(400);
+    exit('Invalid callback');
+}
+
+if ($result['status'] === 'SUCCESS') {
+    try {
+        $payment = $sdk->getPaymentStatus($order['paymentId']);
+    } catch (ClientApiException $e) {
+        http_response_code(503); // MIA POS va reîncerca
+        exit('Retry later');
+    }
+
+    $status = isset($payment['status']) ? $payment['status'] : '';
+    if (!in_array($status, ['SUCCESS', 'FAILED', 'DECLINED', 'EXPIRED'], true)) {
+        http_response_code(503); // plata nu este încă finalizată, MIA POS va reîncerca
+        exit('Retry later');
+    }
+
+    if (isPaymentConfirmed($payment, $order, $terminalId)) { // vezi secțiunea 3
+        // Blocați rândul comenzii (SELECT ... FOR UPDATE) și marcați comanda ca achitată dacă încă așteaptă plata
+    }
+    // Altfel lăsați comanda neschimbată și scrieți în log: o reîncercare ar primi același răspuns
+}
+echo 'OK';
 ```
 
 ---

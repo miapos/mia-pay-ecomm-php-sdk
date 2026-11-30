@@ -18,6 +18,15 @@ use Finergy\MiaPosSdk\Exceptions\ClientApiException;
 class MiaPosSdk
 {
     /**
+     * Fields of a payment result that MIA POS signs. Only the values are signed, sorted by field name
+     * and joined with ';', so neither the names nor the separator are protected by the signature.
+     */
+    const SIGNED_RESULT_FIELDS = [
+        'amount', 'currency', 'orderId', 'paymentDate', 'paymentId',
+        'paymentType', 'status', 'swiftMessageId', 'swiftPayerBank', 'terminalId'
+    ];
+
+    /**
      * @var MiaPosSdk|null Singleton instance of the SDK
      */
     private static $instance = null;
@@ -128,7 +137,7 @@ class MiaPosSdk
             throw new ValidationException('Result string is required.');
         }
 
-        if (empty($signature)) {
+        if (!is_string($signature) || $signature === '') {
             throw new ValidationException('Signature is required.');
         }
 
@@ -149,7 +158,7 @@ class MiaPosSdk
 
         $decodedSignature = base64_decode($signature);
         if ($decodedSignature === false) {
-            throw new ValidationException("Failed to decode the signature {$signature}");
+            throw new ValidationException('Failed to decode the signature.');
         }
 
         $verified = openssl_verify(
@@ -169,11 +178,19 @@ class MiaPosSdk
     /**
      * Forms a signature string based on result data.
      *
+     * Only the fields in SIGNED_RESULT_FIELDS are accepted, and no value may contain ';'. Otherwise
+     * extra fields or a value split across fields could rebuild the string of another genuine result.
+     * A field that is absent or null is left out, as MIA POS does when it signs.
+     *
+     * A valid signature does not prove that the payment belongs to your shop: one signing key serves
+     * all merchants of the bank. Compare paymentId and terminalId with your order and confirm the
+     * payment with getPaymentStatus() before you ship.
+     *
      * @param array $result_data A set of data received when receiving the payment status or when receiving the payment result on callbackUrl
      *
      * @return string Generated string for the data set, for signature verification.
      *
-     * @throws ValidationException If the result data is invalid.
+     * @throws ValidationException If the result data is invalid, has a field MIA POS does not sign or a value with ';'.
      */
     public function formSignStringByResult($result_data)
     {
@@ -181,19 +198,58 @@ class MiaPosSdk
             throw new ValidationException('Result data must be a non-empty array.');
         }
 
+        $invalidFields = [];
+        foreach ($result_data as $key => $value) {
+            if (!in_array((string)$key, self::SIGNED_RESULT_FIELDS, true) || !self::isSignableValue($key, $value)) {
+                $invalidFields[] = (string)$key;
+            }
+        }
+
+        if (!empty($invalidFields)) {
+            throw new ValidationException(
+                'Result data has fields that MIA POS does not sign or values that cannot be signed: ' . implode(', ', $invalidFields),
+                $invalidFields
+            );
+        }
+
+        $result_data = array_filter($result_data, function ($value) {
+            return $value !== null;
+        });
         ksort($result_data);
 
         $result_str = implode(
             ';',
             array_map(function ($key, $value) {
                 if ($key === 'amount') {
-                    return number_format($value, 2, '.', '');
+                    return number_format((float)$value, 2, '.', '');
                 }
                 return (string)$value;
             }, array_keys($result_data), $result_data)
         );
 
         return $result_str;
+    }
+
+    /**
+     * A value can be signed when it is null (left out), a string or a number without ';'.
+     * The amount must be numeric.
+     *
+     * @param string $key Field name.
+     * @param mixed $value Field value.
+     * @return bool
+     */
+    private static function isSignableValue($key, $value)
+    {
+        if ($value === null) {
+            return true;
+        }
+        if (!is_string($value) && !is_int($value) && !is_float($value)) {
+            return false;
+        }
+        if ($key === 'amount' && !is_numeric($value)) {
+            return false;
+        }
+        return strpos((string)$value, ';') === false;
     }
 
     /**
