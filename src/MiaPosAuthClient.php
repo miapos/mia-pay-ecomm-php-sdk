@@ -13,6 +13,12 @@ use Finergy\MiaPosSdk\Exceptions\ClientApiException;
  */
 class MiaPosAuthClient
 {
+    /** Seconds allowed to open the connection to Mia POS. */
+    const CONNECT_TIMEOUT_SECONDS = 5;
+
+    /** Seconds allowed for the whole request, so a slow API cannot hold a shop worker. */
+    const REQUEST_TIMEOUT_SECONDS = 10;
+
     private $baseUrl;
     private $merchantId;
     private $secretKey;
@@ -154,7 +160,8 @@ class MiaPosAuthClient
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 30);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, self::CONNECT_TIMEOUT_SECONDS);
+        curl_setopt($ch, CURLOPT_TIMEOUT, self::REQUEST_TIMEOUT_SECONDS);
         curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
 
         if ($method === 'POST') {
