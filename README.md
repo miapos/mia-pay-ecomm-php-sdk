@@ -66,6 +66,8 @@ When a client chooses to pay via MIA POS on your website, you must register the 
 - **Input**: Payment data (e.g., amount, currency, orderId).
 - **Output**: A `paymentId` and a `checkoutPage` URL for redirecting the client to confirm the payment.
 
+In the examples below the order is an array with the keys `orderId`, `paymentId`, `returnToken`, `amount` and `currency`. Use your own storage.
+
 Example:
 
 ```php
@@ -90,9 +92,9 @@ $paymentData = [
     'currency' => 'MDL',
     'language' => 'ro',
     'payDescription' => 'Payment for order #12345',
-    'callbackUrl' => 'http://your_callback_url',
-    'successUrl' => 'http://your_success_url?orderId=order12345&token=' . $returnToken,
-    'failUrl' => 'http://your_fail_url?orderId=order12345&token=' . $returnToken,
+    'callbackUrl' => 'https://your_callback_url',
+    'successUrl' => 'https://your_success_url?orderId=order12345&token=' . $returnToken,
+    'failUrl' => 'https://your_fail_url?orderId=order12345&token=' . $returnToken,
     'directRedirect' => false, // Optional. QR only. If true, mobile users are automatically redirected to the banking app.
 ];
 
@@ -131,10 +133,10 @@ $secretKey = 'your_secret_key';
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
 // Fetch the order with the paymentId and the token you saved for it
-$order = getOrderFromDatabase(isset($_GET['orderId']) ? (string)$_GET['orderId'] : '');
+$order = getOrderFromDatabase(isset($_GET['orderId']) && is_string($_GET['orderId']) ? $_GET['orderId'] : '');
 $token = isset($_GET['token']) && is_string($_GET['token']) ? $_GET['token'] : '';
 
-if (!$order || $token === '' || !hash_equals($order['returnToken'], $token)) {
+if (!$order || $token === '' || !hash_equals((string)$order['returnToken'], $token)) {
     exit('Invalid request');
 }
 
@@ -160,7 +162,7 @@ if (in_array($status, ['FAILED', 'DECLINED', 'EXPIRED'], true)) {
 
 When the payment succeeds, the client will be redirected to the `successUrl`. The request parameters will include the same data passed during the payment registration, such as the `orderId`.
 
-Check the token and get the payment status as in section 2. Mark the order paid only when the API answer matches the order, as `isPaymentConfirmed()` below checks; the callback (section 4) uses the same check.
+Check the token and get the payment status as in section 2. Mark the order paid only when the API answer matches the order, as `isPaymentConfirmed()` below checks; the callback (section 4) uses the same check. Compare `paymentId` and the currency code without regard to letter case.
 
 Example:
 
@@ -172,15 +174,15 @@ function isPaymentConfirmed($payment, $order, $terminalId)
 {
     return isset($payment['status'], $payment['paymentId'], $payment['terminalId'], $payment['orderId'], $payment['amount'], $payment['currency'])
         && $payment['status'] === 'SUCCESS'
-        && $payment['paymentId'] === $order['paymentId']
+        && strtolower($payment['paymentId']) === strtolower($order['paymentId'])
         && $payment['terminalId'] === $terminalId
-        && (string)$payment['orderId'] === (string)$order['id']
+        && (string)$payment['orderId'] === (string)$order['orderId']
         && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$order['amount'], 2, '.', '')
-        && $payment['currency'] === $order['currency'];
+        && strtoupper($payment['currency']) === strtoupper($order['currency']);
 }
 
 if (isPaymentConfirmed($payment, $order, $terminalId)) {
-    echo "Payment successful! Order ID: " . $payment['orderId'];
+    echo "Payment successful! Order ID: " . htmlspecialchars($order['orderId']);
     // Mark the order paid if it still waits for payment (lock the order row first, see section 4)
 } else {
     echo "Payment could not be verified. Please contact support.";
@@ -195,10 +197,11 @@ After the payment is finalized, the MIA POS system will send a signed callback t
 
 One key signs the callbacks of all merchants of the bank, so a valid signature does not prove that the payment is yours. Before you ship:
 
-1. `formSignStringByResult()` accepts only the fields MIA POS signs (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`) and throws `ValidationException` for any other field or a value with `;`. Do not use `;` in your `orderId`.
+1. `formSignStringByResult()` accepts only the fields MIA POS signs (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). It throws `ValidationException` for any other field, for a value with `;` and when `terminalId`, `orderId`, `paymentId`, `status`, `amount` or `currency` is missing or empty. Answer HTTP 400 and stop. Do not use `;` in your `orderId`.
 2. The callback `paymentId` must be the one you saved for the order, and `terminalId` must be your terminal.
 3. Confirm the payment with `getPaymentStatus()`: status `SUCCESS`, the same `paymentId`, `terminalId`, `orderId`, amount and currency as your order. If the API cannot be reached or does not show the payment as finished yet (`CREATED`, `PENDING`), answer HTTP 503 and MIA POS sends the callback again later.
 4. Mark the order paid only while it waits for payment, under a lock on the order: the callback and the client's return can arrive at the same time.
+5. If the API shows a successful payment that you cannot apply, because the order is already closed (for example cancelled) or the payment does not match it, do not change the order. Add a note that only your staff can see, "payment received but not applied - check manually", log a warning and answer HTTP 200.
 
 Example:
 
@@ -216,28 +219,39 @@ $terminalId = 'your_terminal_id';
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
-// Retrieve callback data (replace with actual input)
-$inputJson = file_get_contents('php://input');
-$callbackData = json_decode($inputJson, true);
+// Read the callback body
+$callbackData = json_decode(file_get_contents('php://input'), true);
+
+if (!is_array($callbackData) || !isset($callbackData['result'], $callbackData['signature'])
+    || !is_array($callbackData['result'])) {
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
 $result = $callbackData['result'];
-$signature = $callbackData['signature'];
 
 try {
+    // Also checks that terminalId, orderId, paymentId, status, amount and currency are present
     $signString = $sdk->formSignStringByResult($result);
-    $isValidSignature = $sdk->verifySignature($signString, $signature);
+    $isValidSignature = $sdk->verifySignature($signString, $callbackData['signature']);
 } catch (ValidationException $e) {
-    $isValidSignature = false;
+    http_response_code(400);
+    exit('Invalid callback');
 } catch (ClientApiException $e) {
     http_response_code(503); // public key not available, MIA POS will retry
     exit('Retry later');
 }
 
-// Fetch the order and the paymentId you saved for it
-$order = getOrderFromDatabase($result['orderId']);
+if (!$isValidSignature) {
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
-if (!$isValidSignature || !$order
-    || $result['paymentId'] !== $order['paymentId']
+// Fetch the order and the paymentId you saved for it
+$order = getOrderFromDatabase((string)$result['orderId']);
+
+if (!$order
+    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])
     || $result['terminalId'] !== $terminalId) {
     http_response_code(400);
     exit('Invalid callback');
@@ -258,9 +272,14 @@ if ($result['status'] === 'SUCCESS') {
     }
 
     if (isPaymentConfirmed($payment, $order, $terminalId)) { // see section 3
-        // Lock the order row (SELECT ... FOR UPDATE) and mark the order paid if it still waits for payment
+        // Lock the order row (SELECT ... FOR UPDATE). If the order still waits for payment, mark it paid.
+        // If it is already closed (for example cancelled), leave it as it is, add a staff-only note
+        // "payment received but not applied - check manually" and log a warning.
+    } elseif ($status === 'SUCCESS') {
+        // Paid, but not as the order expects (amount, currency, terminal): leave the order as it is,
+        // add the same staff-only note and log a warning.
     }
-    // Otherwise leave the order unchanged and log it: a retry would get the same answer
+    // Any other final status leaves the order unchanged: a retry would get the same answer
 }
 echo 'OK';
 ```
@@ -271,3 +290,17 @@ echo 'OK';
 
 1. Always test your integration in the **test environment** before going live.
 2. Ensure secure storage of your API credentials (`merchantId`, `secretKey`) and do not expose them in client-side code.
+3. `MiaPosSdk::SIGNED_RESULT_FIELDS` lists exactly the fields MIA POS signs in a callback `result`. When MIA POS adds a field there, the SDK list is updated in the same release; an older SDK refuses such callbacks with `ValidationException`.
+4. API requests time out after 5 seconds to connect and 10 seconds in total. A callback handler answers HTTP 503 in that case, and MIA POS sends the callback again.
+
+---
+
+## Changelog
+
+### 1.1.0
+
+- `formSignStringByResult()` accepts only the `result` object of a callback. It throws `ValidationException` for a field MIA POS does not sign, a value with `;`, a value that is not a string or a number, a non-numeric `amount`, and a missing or empty `terminalId`, `orderId`, `paymentId`, `status`, `amount` or `currency`. If your code passes anything else, for example the whole callback body, pass only `result`.
+- `verifySignature()` throws `ValidationException` when the signature is not a non-empty string.
+- API requests time out: 5 seconds to connect, 10 seconds in total.
+- `getPaymentStatus()` URL-encodes the payment id.
+- README and examples: confirm a callback with `getPaymentStatus()` before you ship, check a random token on the return URLs, keep error details in your log.

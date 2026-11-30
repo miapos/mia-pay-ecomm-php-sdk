@@ -67,6 +67,8 @@ Când un client alege să plătească prin MIA POS pe site-ul dvs., trebuie să 
 - **Input**: Datele plății (de ex., sumă, monedă, orderId).
 - **Output**: Un `paymentId` și un URL `checkoutPage` pentru redirecționarea clientului pentru confirmarea plății.
 
+În exemplele de mai jos comanda este un array cu cheile `orderId`, `paymentId`, `returnToken`, `amount` și `currency`. Folosiți propria stocare.
+
 Exemplu:
 
 ```php
@@ -91,9 +93,9 @@ $paymentData = [
     'currency' => 'MDL',
     'language' => 'ro',
     'payDescription' => 'Plată pentru comanda #12345',
-    'callbackUrl' => 'http://callback_url_dvs',
-    'successUrl' => 'http://success_url_dvs?orderId=comanda12345&token=' . $returnToken,
-    'failUrl' => 'http://fail_url_dvs?orderId=comanda12345&token=' . $returnToken,
+    'callbackUrl' => 'https://callback_url_dvs',
+    'successUrl' => 'https://success_url_dvs?orderId=comanda12345&token=' . $returnToken,
+    'failUrl' => 'https://fail_url_dvs?orderId=comanda12345&token=' . $returnToken,
     'directRedirect' => false, // Opțional. Doar QR. Dacă true, utilizatorii mobili sunt redirecționați automat către aplicația bancară.
 ];
 
@@ -131,11 +133,11 @@ $secretKey = 'cheia_secretă';
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
 // Găsiți comanda cu paymentId și tokenul salvate pentru ea
-$order = getOrderFromDatabase(isset($_GET['orderId']) ? (string)$_GET['orderId'] : '');
+$order = getOrderFromDatabase(isset($_GET['orderId']) && is_string($_GET['orderId']) ? $_GET['orderId'] : '');
 $token = isset($_GET['token']) && is_string($_GET['token']) ? $_GET['token'] : '';
 
-if (!$order || $token === '' || !hash_equals($order['returnToken'], $token)) {
-    exit('Invalid request');
+if (!$order || $token === '' || !hash_equals((string)$order['returnToken'], $token)) {
+    exit('Cerere invalidă');
 }
 
 try {
@@ -160,7 +162,7 @@ if (in_array($status, ['FAILED', 'DECLINED', 'EXPIRED'], true)) {
 
 Când plata reușește, clientul va fi redirecționat către `successUrl`. Parametrii cererii vor include aceleași date transmise în timpul înregistrării plății, cum ar fi `orderId`.
 
-Verificați tokenul și obțineți statusul plății ca în secțiunea 2. Marcați comanda ca achitată doar când răspunsul API-ului corespunde comenzii, cum verifică `isPaymentConfirmed()` mai jos; callback-ul (secțiunea 4) folosește aceeași verificare.
+Verificați tokenul și obțineți statusul plății ca în secțiunea 2. Marcați comanda ca achitată doar când răspunsul API-ului corespunde comenzii, cum verifică `isPaymentConfirmed()` mai jos; callback-ul (secțiunea 4) folosește aceeași verificare. Comparați `paymentId` și codul valutei fără a ține cont de majuscule.
 
 Exemplu:
 
@@ -172,15 +174,15 @@ function isPaymentConfirmed($payment, $order, $terminalId)
 {
     return isset($payment['status'], $payment['paymentId'], $payment['terminalId'], $payment['orderId'], $payment['amount'], $payment['currency'])
         && $payment['status'] === 'SUCCESS'
-        && $payment['paymentId'] === $order['paymentId']
+        && strtolower($payment['paymentId']) === strtolower($order['paymentId'])
         && $payment['terminalId'] === $terminalId
-        && (string)$payment['orderId'] === (string)$order['id']
+        && (string)$payment['orderId'] === (string)$order['orderId']
         && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$order['amount'], 2, '.', '')
-        && $payment['currency'] === $order['currency'];
+        && strtoupper($payment['currency']) === strtoupper($order['currency']);
 }
 
 if (isPaymentConfirmed($payment, $order, $terminalId)) {
-    echo "Plata a fost efectuată cu succes! Order ID: " . $payment['orderId'];
+    echo "Plata a fost efectuată cu succes! Comanda: " . htmlspecialchars($order['orderId']);
     // Marcați comanda ca achitată dacă încă așteaptă plata (blocați mai întâi rândul comenzii, vezi secțiunea 4)
 } else {
     echo "Plata nu a putut fi verificată. Contactați suportul.";
@@ -195,10 +197,11 @@ După finalizarea plății, sistemul MIA POS va trimite un callback semnat cătr
 
 Aceeași cheie semnează callback-urile tuturor comercianților băncii, deci o semnătură validă nu dovedește că plata este a dvs. Înainte de a livra comanda:
 
-1. `formSignStringByResult()` acceptă doar câmpurile semnate de MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`) și aruncă `ValidationException` pentru orice alt câmp sau pentru o valoare cu `;`. Nu folosiți `;` în `orderId`.
+1. `formSignStringByResult()` acceptă doar câmpurile semnate de MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). Aruncă `ValidationException` pentru orice alt câmp, pentru o valoare cu `;` și când `terminalId`, `orderId`, `paymentId`, `status`, `amount` sau `currency` lipsește sau este gol. Întoarceți HTTP 400 și opriți procesarea. Nu folosiți `;` în `orderId`.
 2. `paymentId` din callback trebuie să fie cel salvat pentru comandă, iar `terminalId` trebuie să fie terminalul dvs.
 3. Confirmați plata cu `getPaymentStatus()`: status `SUCCESS`, același `paymentId`, `terminalId`, `orderId`, aceeași sumă și valută ca în comandă. Dacă API-ul nu răspunde sau nu arată încă plata ca finalizată (`CREATED`, `PENDING`), întoarceți HTTP 503, iar MIA POS va retrimite callback-ul mai târziu.
 4. Marcați comanda ca achitată doar cât timp așteaptă plata și sub un lock pe comandă: callback-ul și revenirea clientului pot sosi în același timp.
+5. Dacă API-ul arată o plată reușită pe care nu o puteți aplica, pentru că comanda este deja închisă (de exemplu anulată) sau plata nu corespunde comenzii, nu modificați comanda. Adăugați o notă vizibilă doar personalului dvs., „plata a fost primită, dar nu a fost aplicată - verificați manual”, scrieți un avertisment în log și întoarceți HTTP 200.
 
 Exemplu:
 
@@ -216,28 +219,39 @@ $terminalId = 'terminalul_dvs';
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
-// Preluați datele din callback (înlocuiți cu inputul real)
-$inputJson = file_get_contents('php://input');
-$callbackData = json_decode($inputJson, true);
+// Citiți corpul callback-ului
+$callbackData = json_decode(file_get_contents('php://input'), true);
+
+if (!is_array($callbackData) || !isset($callbackData['result'], $callbackData['signature'])
+    || !is_array($callbackData['result'])) {
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
 $result = $callbackData['result'];
-$signature = $callbackData['signature'];
 
 try {
+    // Verifică și prezența câmpurilor terminalId, orderId, paymentId, status, amount și currency
     $signString = $sdk->formSignStringByResult($result);
-    $isValidSignature = $sdk->verifySignature($signString, $signature);
+    $isValidSignature = $sdk->verifySignature($signString, $callbackData['signature']);
 } catch (ValidationException $e) {
-    $isValidSignature = false;
+    http_response_code(400);
+    exit('Invalid callback');
 } catch (ClientApiException $e) {
-    http_response_code(503); // public key not available, MIA POS will retry
+    http_response_code(503); // cheia publică nu este disponibilă, MIA POS va reîncerca
     exit('Retry later');
 }
 
-// Preluați comanda și paymentId salvat pentru ea
-$order = getOrderFromDatabase($result['orderId']);
+if (!$isValidSignature) {
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
-if (!$isValidSignature || !$order
-    || $result['paymentId'] !== $order['paymentId']
+// Preluați comanda și paymentId salvat pentru ea
+$order = getOrderFromDatabase((string)$result['orderId']);
+
+if (!$order
+    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])
     || $result['terminalId'] !== $terminalId) {
     http_response_code(400);
     exit('Invalid callback');
@@ -258,9 +272,14 @@ if ($result['status'] === 'SUCCESS') {
     }
 
     if (isPaymentConfirmed($payment, $order, $terminalId)) { // vezi secțiunea 3
-        // Blocați rândul comenzii (SELECT ... FOR UPDATE) și marcați comanda ca achitată dacă încă așteaptă plata
+        // Blocați rândul comenzii (SELECT ... FOR UPDATE). Dacă comanda încă așteaptă plata, marcați-o ca achitată.
+        // Dacă este deja închisă (de exemplu anulată), lăsați-o neschimbată, adăugați o notă doar pentru personal
+        // „plata a fost primită, dar nu a fost aplicată - verificați manual” și scrieți un avertisment în log.
+    } elseif ($status === 'SUCCESS') {
+        // Plătită, dar nu așa cum așteaptă comanda (sumă, valută, terminal): lăsați comanda neschimbată,
+        // adăugați aceeași notă doar pentru personal și scrieți un avertisment în log.
     }
-    // Altfel lăsați comanda neschimbată și scrieți în log: o reîncercare ar primi același răspuns
+    // Orice alt status final lasă comanda neschimbată: o reîncercare ar primi același răspuns
 }
 echo 'OK';
 ```
@@ -271,3 +290,17 @@ echo 'OK';
 
 1. Testați întotdeauna integrarea pe **mediul de testare** înainte de a trece la producție.
 2. Asigurați stocarea sigură a credențialelor API (`merchantId`, `secretKey`) și nu le expuneți în codul clientului.
+3. `MiaPosSdk::SIGNED_RESULT_FIELDS` conține exact câmpurile pe care MIA POS le semnează în `result` din callback. Când MIA POS adaugă un câmp acolo, lista din SDK se actualizează în aceeași versiune; un SDK mai vechi refuză astfel de callback-uri cu `ValidationException`.
+4. Cererile către API expiră după 5 secunde pentru conectare și 10 secunde în total. În acest caz handler-ul de callback întoarce HTTP 503, iar MIA POS retrimite callback-ul.
+
+---
+
+## Istoricul versiunilor
+
+### 1.1.0
+
+- `formSignStringByResult()` acceptă doar obiectul `result` dintr-un callback. Aruncă `ValidationException` pentru un câmp pe care MIA POS nu îl semnează, o valoare cu `;`, o valoare care nu este șir sau număr, un `amount` nenumeric și pentru `terminalId`, `orderId`, `paymentId`, `status`, `amount` sau `currency` lipsă sau gol. Dacă codul dvs. transmite altceva, de exemplu tot corpul callback-ului, transmiteți doar `result`.
+- `verifySignature()` aruncă `ValidationException` când semnătura nu este un șir nevid.
+- Cererile către API au timeout: 5 secunde pentru conectare, 10 secunde în total.
+- `getPaymentStatus()` codifică id-ul plății în URL.
+- README și exemplele: confirmați callback-ul cu `getPaymentStatus()` înainte de livrare, verificați un token aleatoriu pe URL-urile de revenire, păstrați detaliile erorilor în log.

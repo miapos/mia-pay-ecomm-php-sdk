@@ -67,6 +67,8 @@ MIA POS, предоставляемая Finergy Tech, позволяет без�
 - **Входные данные**: Информация о платеже (например, сумма, валюта, orderId).
 - **Выходные данные**: `paymentId` и URL `checkoutPage` для перенаправления клиента на страницу подтверждения оплаты.
 
+В примерах ниже заказ — массив с ключами `orderId`, `paymentId`, `returnToken`, `amount` и `currency`. Используйте своё хранилище.
+
 Пример:
 
 ```php
@@ -91,9 +93,9 @@ $paymentData = [
     'currency' => 'MDL',
     'language' => 'ru',
     'payDescription' => 'Оплата заказа #12345',
-    'callbackUrl' => 'http://ваш_callback_url',
-    'successUrl' => 'http://ваш_success_url?orderId=order12345&token=' . $returnToken,
-    'failUrl' => 'http://ваш_fail_url?orderId=order12345&token=' . $returnToken,
+    'callbackUrl' => 'https://ваш_callback_url',
+    'successUrl' => 'https://ваш_success_url?orderId=order12345&token=' . $returnToken,
+    'failUrl' => 'https://ваш_fail_url?orderId=order12345&token=' . $returnToken,
     'directRedirect' => false, // Опционально. Только QR. Если true, мобильные пользователи автоматически перенаправляются в банковское приложение.
 ];
 
@@ -131,11 +133,11 @@ $secretKey = 'ваш_secret_key';
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
 // Найдите заказ с сохранёнными для него paymentId и токеном
-$order = getOrderFromDatabase(isset($_GET['orderId']) ? (string)$_GET['orderId'] : '');
+$order = getOrderFromDatabase(isset($_GET['orderId']) && is_string($_GET['orderId']) ? $_GET['orderId'] : '');
 $token = isset($_GET['token']) && is_string($_GET['token']) ? $_GET['token'] : '';
 
-if (!$order || $token === '' || !hash_equals($order['returnToken'], $token)) {
-    exit('Invalid request');
+if (!$order || $token === '' || !hash_equals((string)$order['returnToken'], $token)) {
+    exit('Неверный запрос');
 }
 
 try {
@@ -160,7 +162,7 @@ if (in_array($status, ['FAILED', 'DECLINED', 'EXPIRED'], true)) {
 
 Если платёж успешно завершён, клиент будет перенаправлен на `successUrl`. Параметры запроса будут содержать те же данные, что передавались при регистрации, например, `orderId`.
 
-Проверьте токен и получите статус платежа, как в разделе 2. Отмечайте заказ оплаченным, только когда ответ API совпадает с заказом, как проверяет `isPaymentConfirmed()` ниже; callback (раздел 4) использует ту же проверку.
+Проверьте токен и получите статус платежа, как в разделе 2. Отмечайте заказ оплаченным, только когда ответ API совпадает с заказом, как проверяет `isPaymentConfirmed()` ниже; callback (раздел 4) использует ту же проверку. `paymentId` и код валюты сравнивайте без учёта регистра.
 
 Пример:
 
@@ -172,15 +174,15 @@ function isPaymentConfirmed($payment, $order, $terminalId)
 {
     return isset($payment['status'], $payment['paymentId'], $payment['terminalId'], $payment['orderId'], $payment['amount'], $payment['currency'])
         && $payment['status'] === 'SUCCESS'
-        && $payment['paymentId'] === $order['paymentId']
+        && strtolower($payment['paymentId']) === strtolower($order['paymentId'])
         && $payment['terminalId'] === $terminalId
-        && (string)$payment['orderId'] === (string)$order['id']
+        && (string)$payment['orderId'] === (string)$order['orderId']
         && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$order['amount'], 2, '.', '')
-        && $payment['currency'] === $order['currency'];
+        && strtoupper($payment['currency']) === strtoupper($order['currency']);
 }
 
 if (isPaymentConfirmed($payment, $order, $terminalId)) {
-    echo "Оплата прошла успешно! Номер заказа: " . $payment['orderId'];
+    echo "Оплата прошла успешно! Номер заказа: " . htmlspecialchars($order['orderId']);
     // Отметьте заказ оплаченным, если он ещё ждёт оплаты (сначала заблокируйте строку заказа, см. раздел 4)
 } else {
     echo "Платёж не удалось подтвердить. Обратитесь в поддержку.";
@@ -195,10 +197,11 @@ if (isPaymentConfirmed($payment, $order, $terminalId)) {
 
 Один ключ подписывает callback всех мерчантов банка, поэтому верная подпись не доказывает, что платёж ваш. Перед отгрузкой заказа:
 
-1. `formSignStringByResult()` принимает только поля, которые подписывает MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`), и бросает `ValidationException` на любое другое поле или значение с `;`. Не используйте `;` в `orderId`.
+1. `formSignStringByResult()` принимает только поля, которые подписывает MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). Он бросает `ValidationException` на любое другое поле, на значение с `;` и когда `terminalId`, `orderId`, `paymentId`, `status`, `amount` или `currency` отсутствует или пусто. Верните HTTP 400 и остановите обработку. Не используйте `;` в `orderId`.
 2. `paymentId` из callback должен совпадать с сохранённым для заказа, а `terminalId` — с вашим терминалом.
 3. Подтвердите платёж через `getPaymentStatus()`: статус `SUCCESS`, тот же `paymentId`, `terminalId`, `orderId`, та же сумма и валюта, что в заказе. Если API не отвечает или ещё не показывает платёж завершённым (`CREATED`, `PENDING`), верните HTTP 503, и MIA POS пришлёт callback повторно.
 4. Отмечайте заказ оплаченным, только пока он ждёт оплаты, и под блокировкой заказа: callback и возврат клиента могут прийти одновременно.
+5. Если API показывает успешный платёж, который нельзя применить, потому что заказ уже закрыт (например, отменён) или платёж не совпадает с заказом, не меняйте заказ. Добавьте заметку, которую видят только ваши сотрудники, «платёж получен, но не применён - проверьте вручную», запишите предупреждение в лог и верните HTTP 200.
 
 Пример:
 
@@ -216,28 +219,39 @@ $terminalId = 'ваш_terminal_id';
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
-// Получите данные из callback (замените на реальный ввод)
-$inputJson = file_get_contents('php://input');
-$callbackData = json_decode($inputJson, true);
+// Прочитайте тело callback
+$callbackData = json_decode(file_get_contents('php://input'), true);
+
+if (!is_array($callbackData) || !isset($callbackData['result'], $callbackData['signature'])
+    || !is_array($callbackData['result'])) {
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
 $result = $callbackData['result'];
-$signature = $callbackData['signature'];
 
 try {
+    // Заодно проверяет, что terminalId, orderId, paymentId, status, amount и currency на месте
     $signString = $sdk->formSignStringByResult($result);
-    $isValidSignature = $sdk->verifySignature($signString, $signature);
+    $isValidSignature = $sdk->verifySignature($signString, $callbackData['signature']);
 } catch (ValidationException $e) {
-    $isValidSignature = false;
+    http_response_code(400);
+    exit('Invalid callback');
 } catch (ClientApiException $e) {
-    http_response_code(503); // public key not available, MIA POS will retry
+    http_response_code(503); // публичный ключ недоступен, MIA POS повторит callback
     exit('Retry later');
 }
 
-// Найдите заказ и сохранённый для него paymentId
-$order = getOrderFromDatabase($result['orderId']);
+if (!$isValidSignature) {
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
-if (!$isValidSignature || !$order
-    || $result['paymentId'] !== $order['paymentId']
+// Найдите заказ и сохранённый для него paymentId
+$order = getOrderFromDatabase((string)$result['orderId']);
+
+if (!$order
+    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])
     || $result['terminalId'] !== $terminalId) {
     http_response_code(400);
     exit('Invalid callback');
@@ -258,9 +272,14 @@ if ($result['status'] === 'SUCCESS') {
     }
 
     if (isPaymentConfirmed($payment, $order, $terminalId)) { // см. раздел 3
-        // Заблокируйте строку заказа (SELECT ... FOR UPDATE) и отметьте заказ оплаченным, если он ещё ждёт оплаты
+        // Заблокируйте строку заказа (SELECT ... FOR UPDATE). Если заказ ещё ждёт оплаты, отметьте его оплаченным.
+        // Если он уже закрыт (например, отменён), оставьте его как есть, добавьте заметку только для сотрудников
+        // «платёж получен, но не применён - проверьте вручную» и запишите предупреждение в лог.
+    } elseif ($status === 'SUCCESS') {
+        // Оплачено, но не так, как ждёт заказ (сумма, валюта, терминал): оставьте заказ как есть,
+        // добавьте ту же заметку только для сотрудников и запишите предупреждение в лог.
     }
-    // Иначе оставьте заказ без изменений и запишите в лог: повтор получит тот же ответ
+    // Любой другой финальный статус оставляет заказ без изменений: повтор получит тот же ответ
 }
 echo 'OK';
 ```
@@ -271,3 +290,17 @@ echo 'OK';
 
 1. Всегда тестируйте вашу интеграцию в **тестовой среде** перед переходом в продакшн.
 2. Убедитесь, что данные API (`merchantId`, `secretKey`) хранятся в безопасности и не отображаются в клиентском коде.
+3. `MiaPosSdk::SIGNED_RESULT_FIELDS` содержит ровно те поля, которые MIA POS подписывает в `result` callback. Когда MIA POS добавляет туда поле, список в SDK обновляется в том же выпуске; более старый SDK отклоняет такие callback с `ValidationException`.
+4. Запросы к API прерываются через 5 секунд на подключение и 10 секунд в целом. В этом случае обработчик callback возвращает HTTP 503, и MIA POS присылает callback повторно.
+
+---
+
+## История версий
+
+### 1.1.0
+
+- `formSignStringByResult()` принимает только объект `result` из callback. Он бросает `ValidationException` на поле, которое MIA POS не подписывает, на значение с `;`, на значение, которое не строка и не число, на нечисловой `amount` и когда `terminalId`, `orderId`, `paymentId`, `status`, `amount` или `currency` отсутствует или пусто. Если ваш код передаёт что-то другое, например всё тело callback, передавайте только `result`.
+- `verifySignature()` бросает `ValidationException`, когда подпись не непустая строка.
+- У запросов к API есть таймаут: 5 секунд на подключение, 10 секунд в целом.
+- `getPaymentStatus()` кодирует id платежа в URL.
+- README и примеры: подтверждайте callback через `getPaymentStatus()` перед отгрузкой, проверяйте случайный токен на URL возврата, держите детали ошибок в логе.
