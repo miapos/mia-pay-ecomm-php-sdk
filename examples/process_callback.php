@@ -46,7 +46,10 @@ $order = [
 ];
 
 /**
- * Ends the request with an HTTP status and a short text. MIA POS sends the callback again after 503.
+ * Ends the request with an HTTP status and a short text. MIA POS sends the callback again after 503. Print
+ * nothing before it: once output has started, PHP can no longer set the status (with output buffering off,
+ * as with `php -S` or PHP-FPM without a php.ini), the answer stays 200 and MIA POS does not send the callback
+ * again.
  */
 function answer($httpCode, $text)
 {
@@ -147,7 +150,8 @@ try {
     if (!verifyWithCachedKey($sdk, $signString, $callbackData['signature'], $keyCacheFile)) {
         refuseCallback('invalid signature');
     }
-    echo "Signature verification: VALID\n";
+    // Nothing is printed here: the answer may still have to be a 503 (see answer())
+    error_log('Mia POS example: signature verification: VALID');
 
     if ($result['status'] !== 'SUCCESS') {
         answer(200, 'Payment is not successful: nothing to ship');
