@@ -35,6 +35,7 @@ $terminalId = 'TRMW0001'; // Replace with your Terminal ID
 $keyCacheFile = __DIR__ . '/var/mia_pos_public_key.json';
 const KEY_MAX_AGE = 86400;        // fetch the key again when it is a day old
 const KEY_MIN_REFETCH_AGE = 300;  // or when a signature does not match a key at least 5 minutes old
+const KEY_RETRY_SECONDS = 60;     // after a failed fetch, do not fetch again for a minute
 
 // The order as stored in your database when the payment was created (replace with your lookup)
 $order = [
@@ -79,12 +80,14 @@ function saveKeyCache($keyCacheFile, array $data)
 /**
  * Verifies the signature with the cached public key. The key is fetched only when there is none, it is a day
  * old, or the signature does not match a key at least 5 minutes old (MIA POS may have changed it), so forged
- * callbacks cannot make you call the API on every request.
+ * callbacks cannot make you call the API on every request. After a failed fetch, the key is not fetched again
+ * for a minute: callbacks in that minute get HTTP 503 at once.
  */
 function verifyWithCachedKey(MiaPosSdk $sdk, $signString, $signature, $keyCacheFile)
 {
     $cached = is_file($keyCacheFile) ? json_decode((string)file_get_contents($keyCacheFile), true) : null;
-    $age = is_array($cached) && isset($cached['key'], $cached['fetchedAt']) ? time() - (int)$cached['fetchedAt'] : null;
+    $cached = is_array($cached) ? $cached : [];
+    $age = isset($cached['key'], $cached['fetchedAt']) ? time() - (int)$cached['fetchedAt'] : null;
     if ($age !== null && $age < KEY_MAX_AGE) {
         try {
             if ($sdk->verifySignatureWithKey($signString, $signature, $cached['key'])) {
@@ -97,8 +100,17 @@ function verifyWithCachedKey(MiaPosSdk $sdk, $signString, $signature, $keyCacheF
             return false;
         }
     }
-    $publicKey = $sdk->getPublicKey(); // ClientApiException: answer HTTP 503, MIA POS retries
-    $isValid = $sdk->verifySignatureWithKey($signString, $signature, $publicKey);
+    if (isset($cached['failedAt']) && time() - (int)$cached['failedAt'] < KEY_RETRY_SECONDS) {
+        throw new ClientApiException('The public key could not be fetched less than a minute ago, not fetched again yet');
+    }
+    try {
+        $publicKey = $sdk->getPublicKey(); // ClientApiException: answer HTTP 503, MIA POS retries
+        // ValidationException when the key cannot be parsed, so a broken key is never kept
+        $isValid = $sdk->verifySignatureWithKey($signString, $signature, $publicKey);
+    } catch (Exception $e) {
+        saveKeyCache($keyCacheFile, ['failedAt' => time()] + $cached);
+        throw $e;
+    }
     saveKeyCache($keyCacheFile, ['key' => $publicKey, 'fetchedAt' => time()]);
     return $isValid;
 }
