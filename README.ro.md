@@ -197,13 +197,14 @@ După finalizarea plății, sistemul MIA POS va trimite un callback semnat cătr
 
 Aceeași cheie semnează callback-urile tuturor comercianților băncii, deci o semnătură validă nu dovedește că plata este a dvs. Înainte de a livra comanda:
 
-1. `formSignStringByResult()` acceptă doar câmpurile semnate de MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). Aruncă `ValidationException` pentru orice alt câmp, pentru o valoare cu `;` și când `terminalId`, `orderId`, `paymentId`, `status`, `amount` sau `currency` lipsește sau este gol. Întoarceți HTTP 400 și opriți procesarea. Nu folosiți `;` în `orderId`.
-2. `paymentId` din callback trebuie să fie cel salvat pentru comandă, iar `terminalId` trebuie să fie terminalul dvs.
-3. Confirmați plata cu `getPaymentStatus()`: status `SUCCESS`, același `paymentId`, `terminalId`, `orderId`, aceeași sumă și valută ca în comandă. Dacă API-ul nu răspunde sau nu arată încă plata ca finalizată (`CREATED`, `PENDING`), întoarceți HTTP 503, iar MIA POS va retrimite callback-ul mai târziu.
-4. Marcați comanda ca achitată doar cât timp așteaptă plata și sub un lock pe comandă: callback-ul și revenirea clientului pot sosi în același timp.
-5. Dacă API-ul arată o plată reușită pe care nu o puteți aplica, pentru că comanda este deja închisă (de exemplu anulată) sau plata nu corespunde comenzii, nu modificați comanda. Adăugați o notă vizibilă doar personalului dvs., „plata a fost primită, dar nu a fost aplicată - verificați manual”, scrieți un avertisment în log și întoarceți HTTP 200.
+1. Verificați mai întâi că `terminalId` din callback este terminalul dvs. și că `paymentId` este cel salvat pentru comandă. Întoarceți același HTTP 400 la orice refuz și păstrați motivul doar în log, ca cel care trimite cererea să nu afle ce terminale și comenzi sunt ale dvs. Un callback fals nu vă costă atunci nicio cerere către API.
+2. `formSignStringByResult()` acceptă doar câmpurile semnate de MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). Aruncă `ValidationException` pentru orice alt câmp, pentru o valoare cu `;` și când `terminalId`, `orderId`, `paymentId`, `status`, `amount` sau `currency` lipsește sau este gol. Întoarceți același HTTP 400 și scrieți acest refuz în log ca eroare: dacă MIA POS începe să trimită un câmp nou, fiecare callback va fi refuzat aici până când actualizați SDK-ul. Nu folosiți `;` în `orderId`.
+3. Verificați semnătura cu cheia publică MIA POS păstrată în cache-ul dvs.: `getPublicKey()` obține cheia, `verifySignatureWithKey()` verifică semnătura cu ea. Cheia nu este secretă, dar păstrați-o acolo unde doar aplicația dvs. poate scrie: o cheie pusă acolo de altcineva ar face să treacă callback-uri false. Obțineți-o din nou când are o zi sau când o semnătură nu corespunde unei chei obținute cu cel puțin 5 minute în urmă (MIA POS ar fi putut să o schimbe), niciodată mai des: altfel callback-urile false vă fac să apelați API-ul la fiecare cerere. `verifySignature()` obține cheia la fiecare apel.
+4. Confirmați plata cu `getPaymentStatus()`: status `SUCCESS`, același `paymentId`, `terminalId`, `orderId`, aceeași sumă și valută ca în comandă. Dacă API-ul nu răspunde sau nu arată încă plata ca finalizată (`CREATED`, `PENDING`), întoarceți HTTP 503, iar MIA POS va retrimite callback-ul mai târziu.
+5. Marcați comanda ca achitată doar cât timp așteaptă plata și sub un lock pe comandă: callback-ul și revenirea clientului pot sosi în același timp.
+6. Dacă API-ul arată o plată reușită pe care nu o puteți aplica, pentru că comanda este deja închisă (de exemplu anulată sau achitată cu altă plată: o posibilă plată dublă) sau plata nu corespunde comenzii, nu modificați comanda. Adăugați o notă vizibilă doar personalului dvs., „plata a fost primită, dar nu a fost aplicată - verificați manual”, scrieți o eroare în log și întoarceți HTTP 200.
 
-Exemplu:
+Exemplu (codul complet, cu `verifyWithCachedKey()`, este în `examples/process_callback.php`):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
@@ -216,47 +217,62 @@ $baseUrl = 'https://ecomm-test.miapos.md/';
 $merchantId = 'merchantul_dvs';
 $secretKey = 'cheia_secretă';
 $terminalId = 'terminalul_dvs';
+$keyCacheFile = __DIR__ . '/var/mia_pos_public_key.json'; // doar aplicația dvs. poate scrie acolo
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
+
+// Același răspuns la orice refuz; motivul ajunge doar în log
+function refuseCallback($reason, $level = 'warning')
+{
+    error_log("MIA POS callback refused [$level]: $reason");
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
 // Citiți corpul callback-ului
 $callbackData = json_decode(file_get_contents('php://input'), true);
 
 if (!is_array($callbackData) || !isset($callbackData['result'], $callbackData['signature'])
-    || !is_array($callbackData['result'])) {
-    http_response_code(400);
-    exit('Invalid callback');
+    || !is_array($callbackData['result']) || !is_string($callbackData['signature'])) {
+    refuseCallback('invalid body');
 }
 
 $result = $callbackData['result'];
 
+// 1. Terminalul dvs. și paymentId salvat pentru comandă
+$order = isset($result['orderId']) && is_scalar($result['orderId'])
+    ? getOrderFromDatabase((string)$result['orderId']) : null;
+
+if (!$order || !isset($result['terminalId'], $result['paymentId'])
+    || $result['terminalId'] !== $terminalId || !is_string($result['paymentId'])
+    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])) {
+    refuseCallback('not the payment of this order on this terminal');
+}
+
+// 2. Doar câmpurile semnate de MIA POS; verifică și prezența câmpurilor terminalId, orderId, paymentId,
+// status, amount și currency
 try {
-    // Verifică și prezența câmpurilor terminalId, orderId, paymentId, status, amount și currency
     $signString = $sdk->formSignStringByResult($result);
-    $isValidSignature = $sdk->verifySignature($signString, $callbackData['signature']);
 } catch (ValidationException $e) {
-    http_response_code(400);
-    exit('Invalid callback');
+    refuseCallback('result not accepted, update the SDK if MIA POS added a field: ' . $e->getMessage(), 'error');
+}
+
+// 3. Semnătura, verificată cu cheia publică din cache
+try {
+    $isValidSignature = verifyWithCachedKey($sdk, $signString, $callbackData['signature'], $keyCacheFile);
 } catch (ClientApiException $e) {
     http_response_code(503); // cheia publică nu este disponibilă, MIA POS va reîncerca
+    exit('Retry later');
+} catch (ValidationException $e) {
+    http_response_code(503); // cheia primită de la API nu poate fi folosită, MIA POS va reîncerca
     exit('Retry later');
 }
 
 if (!$isValidSignature) {
-    http_response_code(400);
-    exit('Invalid callback');
+    refuseCallback('invalid signature');
 }
 
-// Preluați comanda și paymentId salvat pentru ea
-$order = getOrderFromDatabase((string)$result['orderId']);
-
-if (!$order
-    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])
-    || $result['terminalId'] !== $terminalId) {
-    http_response_code(400);
-    exit('Invalid callback');
-}
-
+// 4. API-ul
 if ($result['status'] === 'SUCCESS') {
     try {
         $payment = $sdk->getPaymentStatus($order['paymentId']);
@@ -273,11 +289,12 @@ if ($result['status'] === 'SUCCESS') {
 
     if (isPaymentConfirmed($payment, $order, $terminalId)) { // vezi secțiunea 3
         // Blocați rândul comenzii (SELECT ... FOR UPDATE). Dacă comanda încă așteaptă plata, marcați-o ca achitată.
-        // Dacă este deja închisă (de exemplu anulată), lăsați-o neschimbată, adăugați o notă doar pentru personal
-        // „plata a fost primită, dar nu a fost aplicată - verificați manual” și scrieți un avertisment în log.
+        // Dacă este deja închisă (de exemplu anulată sau achitată cu altă plată), lăsați-o neschimbată, adăugați
+        // o notă doar pentru personal „plata a fost primită, dar nu a fost aplicată - verificați manual” și scrieți
+        // o eroare în log.
     } elseif ($status === 'SUCCESS') {
         // Plătită, dar nu așa cum așteaptă comanda (sumă, valută, terminal): lăsați comanda neschimbată,
-        // adăugați aceeași notă doar pentru personal și scrieți un avertisment în log.
+        // adăugați aceeași notă doar pentru personal și scrieți o eroare în log.
     }
     // Orice alt status final lasă comanda neschimbată: o reîncercare ar primi același răspuns
 }
@@ -290,8 +307,9 @@ echo 'OK';
 
 1. Testați întotdeauna integrarea pe **mediul de testare** înainte de a trece la producție.
 2. Asigurați stocarea sigură a credențialelor API (`merchantId`, `secretKey`) și nu le expuneți în codul clientului.
-3. `MiaPosSdk::SIGNED_RESULT_FIELDS` conține exact câmpurile pe care MIA POS le semnează în `result` din callback. Când MIA POS adaugă un câmp acolo, lista din SDK se actualizează în aceeași versiune; un SDK mai vechi refuză astfel de callback-uri cu `ValidationException`.
+3. `MiaPosSdk::SIGNED_RESULT_FIELDS` conține exact câmpurile pe care MIA POS le semnează în `result` din callback. Când MIA POS adaugă un câmp acolo, lista din SDK se actualizează în aceeași versiune; un SDK mai vechi refuză astfel de callback-uri cu `ValidationException`. Scrieți aceste refuzuri în log ca erori, ca să observați când trebuie să actualizați SDK-ul.
 4. Cererile către API expiră după 5 secunde pentru conectare și 10 secunde în total. În acest caz handler-ul de callback întoarce HTTP 503, iar MIA POS retrimite callback-ul.
+5. Un `ValidationException` citează cel mult 10 nume de câmpuri din callback, fiecare scurtat la 32 de caractere, cu orice caracter în afară de litere, cifre, `_` și `-` înlocuit cu `?`.
 
 ---
 
@@ -299,8 +317,10 @@ echo 'OK';
 
 ### 1.1.0
 
-- `formSignStringByResult()` acceptă doar obiectul `result` dintr-un callback. Aruncă `ValidationException` pentru un câmp pe care MIA POS nu îl semnează, o valoare cu `;`, o valoare care nu este șir sau număr, un `amount` nenumeric și pentru `terminalId`, `orderId`, `paymentId`, `status`, `amount` sau `currency` lipsă sau gol. Dacă codul dvs. transmite altceva, de exemplu tot corpul callback-ului, transmiteți doar `result`.
+- **Schimbare de comportament - verificați înainte de actualizare:** `formSignStringByResult()` acceptă doar obiectul `result` dintr-un callback. Aruncă `ValidationException` pentru un câmp pe care MIA POS nu îl semnează, o valoare cu `;`, o valoare care nu este șir sau număr, un `amount` nenumeric și pentru `terminalId`, `orderId`, `paymentId`, `status`, `amount` sau `currency` lipsă sau gol. Dacă codul dvs. transmite altceva, de exemplu tot corpul callback-ului, transmiteți doar `result`.
+- Metode noi `getPublicKey()` și `verifySignatureWithKey()`: verificați callback-urile cu o cheie publică păstrată în cache, în loc să o obțineți la fiecare callback, cum face `verifySignature()`.
 - `verifySignature()` aruncă `ValidationException` când semnătura nu este un șir nevid.
+- Mesajele `ValidationException` citează cel mult 10 nume de câmpuri din callback, scurtate și cu caracterele neașteptate înlocuite.
 - Cererile către API au timeout: 5 secunde pentru conectare, 10 secunde în total.
 - `getPaymentStatus()` codifică id-ul plății în URL.
-- README și exemplele: confirmați callback-ul cu `getPaymentStatus()` înainte de livrare, verificați un token aleatoriu pe URL-urile de revenire, păstrați detaliile erorilor în log.
+- README și exemplele: verificați `terminalId` și `paymentId` înainte de semnătură și întoarceți același HTTP 400 la orice refuz, verificați semnătura cu o cheie publică din cache, confirmați callback-ul cu `getPaymentStatus()` înainte de livrare, scrieți în log ca erori refuzurile câmpurilor necunoscute, verificați un token aleatoriu pe URL-urile de revenire, păstrați detaliile erorilor în log.

@@ -197,13 +197,14 @@ if (isPaymentConfirmed($payment, $order, $terminalId)) {
 
 Один ключ подписывает callback всех мерчантов банка, поэтому верная подпись не доказывает, что платёж ваш. Перед отгрузкой заказа:
 
-1. `formSignStringByResult()` принимает только поля, которые подписывает MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). Он бросает `ValidationException` на любое другое поле, на значение с `;` и когда `terminalId`, `orderId`, `paymentId`, `status`, `amount` или `currency` отсутствует или пусто. Верните HTTP 400 и остановите обработку. Не используйте `;` в `orderId`.
-2. `paymentId` из callback должен совпадать с сохранённым для заказа, а `terminalId` — с вашим терминалом.
-3. Подтвердите платёж через `getPaymentStatus()`: статус `SUCCESS`, тот же `paymentId`, `terminalId`, `orderId`, та же сумма и валюта, что в заказе. Если API не отвечает или ещё не показывает платёж завершённым (`CREATED`, `PENDING`), верните HTTP 503, и MIA POS пришлёт callback повторно.
-4. Отмечайте заказ оплаченным, только пока он ждёт оплаты, и под блокировкой заказа: callback и возврат клиента могут прийти одновременно.
-5. Если API показывает успешный платёж, который нельзя применить, потому что заказ уже закрыт (например, отменён) или платёж не совпадает с заказом, не меняйте заказ. Добавьте заметку, которую видят только ваши сотрудники, «платёж получен, но не применён - проверьте вручную», запишите предупреждение в лог и верните HTTP 200.
+1. Сначала проверьте, что `terminalId` из callback — ваш терминал, а `paymentId` совпадает с сохранённым для заказа. На любой отказ отвечайте одним и тем же HTTP 400, а причину пишите только в лог, чтобы отправитель не узнал, какие терминалы и заказы ваши. Тогда поддельный callback не стоит вам ни одного запроса к API.
+2. `formSignStringByResult()` принимает только поля, которые подписывает MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). Он бросает `ValidationException` на любое другое поле, на значение с `;` и когда `terminalId`, `orderId`, `paymentId`, `status`, `amount` или `currency` отсутствует или пусто. Верните тот же HTTP 400 и запишите этот отказ в лог как ошибку: если MIA POS начнёт присылать новое поле, каждый callback будет отклоняться здесь, пока вы не обновите SDK. Не используйте `;` в `orderId`.
+3. Проверяйте подпись публичным ключом MIA POS из вашего кэша: `getPublicKey()` получает ключ, `verifySignatureWithKey()` проверяет им подпись. Ключ не секретный, но храните его там, куда может писать только ваше приложение: подложенный туда ключ пропустит поддельные callback. Получайте его заново, когда ему исполнился день или когда подпись не совпала с ключом, полученным не меньше 5 минут назад (MIA POS мог его сменить), и никогда чаще: иначе поддельные callback заставят вас обращаться к API на каждый запрос. `verifySignature()` получает ключ при каждом вызове.
+4. Подтвердите платёж через `getPaymentStatus()`: статус `SUCCESS`, тот же `paymentId`, `terminalId`, `orderId`, та же сумма и валюта, что в заказе. Если API не отвечает или ещё не показывает платёж завершённым (`CREATED`, `PENDING`), верните HTTP 503, и MIA POS пришлёт callback повторно.
+5. Отмечайте заказ оплаченным, только пока он ждёт оплаты, и под блокировкой заказа: callback и возврат клиента могут прийти одновременно.
+6. Если API показывает успешный платёж, который нельзя применить, потому что заказ уже закрыт (например, отменён или оплачен другим платежом: возможна двойная оплата) или платёж не совпадает с заказом, не меняйте заказ. Добавьте заметку, которую видят только ваши сотрудники, «платёж получен, но не применён - проверьте вручную», запишите ошибку в лог и верните HTTP 200.
 
-Пример:
+Пример (полный код, с `verifyWithCachedKey()`, — в `examples/process_callback.php`):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
@@ -216,47 +217,62 @@ $baseUrl = 'https://ecomm-test.miapos.md/';
 $merchantId = 'ваш_merchant_id';
 $secretKey = 'ваш_secret_key';
 $terminalId = 'ваш_terminal_id';
+$keyCacheFile = __DIR__ . '/var/mia_pos_public_key.json'; // писать туда может только ваше приложение
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
+
+// Один и тот же ответ на любой отказ; причина — только в лог
+function refuseCallback($reason, $level = 'warning')
+{
+    error_log("MIA POS callback refused [$level]: $reason");
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
 // Прочитайте тело callback
 $callbackData = json_decode(file_get_contents('php://input'), true);
 
 if (!is_array($callbackData) || !isset($callbackData['result'], $callbackData['signature'])
-    || !is_array($callbackData['result'])) {
-    http_response_code(400);
-    exit('Invalid callback');
+    || !is_array($callbackData['result']) || !is_string($callbackData['signature'])) {
+    refuseCallback('invalid body');
 }
 
 $result = $callbackData['result'];
 
+// 1. Ваш терминал и сохранённый для заказа paymentId
+$order = isset($result['orderId']) && is_scalar($result['orderId'])
+    ? getOrderFromDatabase((string)$result['orderId']) : null;
+
+if (!$order || !isset($result['terminalId'], $result['paymentId'])
+    || $result['terminalId'] !== $terminalId || !is_string($result['paymentId'])
+    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])) {
+    refuseCallback('not the payment of this order on this terminal');
+}
+
+// 2. Только поля, которые подписывает MIA POS; заодно проверяет, что terminalId, orderId, paymentId,
+// status, amount и currency на месте
 try {
-    // Заодно проверяет, что terminalId, orderId, paymentId, status, amount и currency на месте
     $signString = $sdk->formSignStringByResult($result);
-    $isValidSignature = $sdk->verifySignature($signString, $callbackData['signature']);
 } catch (ValidationException $e) {
-    http_response_code(400);
-    exit('Invalid callback');
+    refuseCallback('result not accepted, update the SDK if MIA POS added a field: ' . $e->getMessage(), 'error');
+}
+
+// 3. Подпись, проверенная публичным ключом из кэша
+try {
+    $isValidSignature = verifyWithCachedKey($sdk, $signString, $callbackData['signature'], $keyCacheFile);
 } catch (ClientApiException $e) {
     http_response_code(503); // публичный ключ недоступен, MIA POS повторит callback
+    exit('Retry later');
+} catch (ValidationException $e) {
+    http_response_code(503); // ключ из API нельзя использовать, MIA POS повторит callback
     exit('Retry later');
 }
 
 if (!$isValidSignature) {
-    http_response_code(400);
-    exit('Invalid callback');
+    refuseCallback('invalid signature');
 }
 
-// Найдите заказ и сохранённый для него paymentId
-$order = getOrderFromDatabase((string)$result['orderId']);
-
-if (!$order
-    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])
-    || $result['terminalId'] !== $terminalId) {
-    http_response_code(400);
-    exit('Invalid callback');
-}
-
+// 4. API
 if ($result['status'] === 'SUCCESS') {
     try {
         $payment = $sdk->getPaymentStatus($order['paymentId']);
@@ -273,11 +289,11 @@ if ($result['status'] === 'SUCCESS') {
 
     if (isPaymentConfirmed($payment, $order, $terminalId)) { // см. раздел 3
         // Заблокируйте строку заказа (SELECT ... FOR UPDATE). Если заказ ещё ждёт оплаты, отметьте его оплаченным.
-        // Если он уже закрыт (например, отменён), оставьте его как есть, добавьте заметку только для сотрудников
-        // «платёж получен, но не применён - проверьте вручную» и запишите предупреждение в лог.
+        // Если он уже закрыт (например, отменён или оплачен другим платежом), оставьте его как есть, добавьте
+        // заметку только для сотрудников «платёж получен, но не применён - проверьте вручную» и запишите ошибку в лог.
     } elseif ($status === 'SUCCESS') {
         // Оплачено, но не так, как ждёт заказ (сумма, валюта, терминал): оставьте заказ как есть,
-        // добавьте ту же заметку только для сотрудников и запишите предупреждение в лог.
+        // добавьте ту же заметку только для сотрудников и запишите ошибку в лог.
     }
     // Любой другой финальный статус оставляет заказ без изменений: повтор получит тот же ответ
 }
@@ -290,8 +306,9 @@ echo 'OK';
 
 1. Всегда тестируйте вашу интеграцию в **тестовой среде** перед переходом в продакшн.
 2. Убедитесь, что данные API (`merchantId`, `secretKey`) хранятся в безопасности и не отображаются в клиентском коде.
-3. `MiaPosSdk::SIGNED_RESULT_FIELDS` содержит ровно те поля, которые MIA POS подписывает в `result` callback. Когда MIA POS добавляет туда поле, список в SDK обновляется в том же выпуске; более старый SDK отклоняет такие callback с `ValidationException`.
+3. `MiaPosSdk::SIGNED_RESULT_FIELDS` содержит ровно те поля, которые MIA POS подписывает в `result` callback. Когда MIA POS добавляет туда поле, список в SDK обновляется в том же выпуске; более старый SDK отклоняет такие callback с `ValidationException`. Пишите эти отказы в лог как ошибки, чтобы заметить, когда пора обновить SDK.
 4. Запросы к API прерываются через 5 секунд на подключение и 10 секунд в целом. В этом случае обработчик callback возвращает HTTP 503, и MIA POS присылает callback повторно.
+5. `ValidationException` называет не больше 10 имён полей из callback, каждое обрезано до 32 символов, а любой символ, кроме букв, цифр, `_` и `-`, заменён на `?`.
 
 ---
 
@@ -299,8 +316,10 @@ echo 'OK';
 
 ### 1.1.0
 
-- `formSignStringByResult()` принимает только объект `result` из callback. Он бросает `ValidationException` на поле, которое MIA POS не подписывает, на значение с `;`, на значение, которое не строка и не число, на нечисловой `amount` и когда `terminalId`, `orderId`, `paymentId`, `status`, `amount` или `currency` отсутствует или пусто. Если ваш код передаёт что-то другое, например всё тело callback, передавайте только `result`.
+- **Изменение поведения — проверьте перед обновлением:** `formSignStringByResult()` принимает только объект `result` из callback. Он бросает `ValidationException` на поле, которое MIA POS не подписывает, на значение с `;`, на значение, которое не строка и не число, на нечисловой `amount` и когда `terminalId`, `orderId`, `paymentId`, `status`, `amount` или `currency` отсутствует или пусто. Если ваш код передаёт что-то другое, например всё тело callback, передавайте только `result`.
+- Новые методы `getPublicKey()` и `verifySignatureWithKey()`: проверяйте callback публичным ключом из вашего кэша, а не получайте его на каждый callback, как делает `verifySignature()`.
 - `verifySignature()` бросает `ValidationException`, когда подпись не непустая строка.
+- Сообщения `ValidationException` называют не больше 10 имён полей из callback, обрезанных и с заменёнными неожиданными символами.
 - У запросов к API есть таймаут: 5 секунд на подключение, 10 секунд в целом.
 - `getPaymentStatus()` кодирует id платежа в URL.
-- README и примеры: подтверждайте callback через `getPaymentStatus()` перед отгрузкой, проверяйте случайный токен на URL возврата, держите детали ошибок в логе.
+- README и примеры: проверяйте `terminalId` и `paymentId` до подписи и отвечайте на любой отказ одним и тем же HTTP 400, проверяйте подпись публичным ключом из кэша, подтверждайте callback через `getPaymentStatus()` перед отгрузкой, пишите в лог как ошибки отказы из-за неизвестных полей, проверяйте случайный токен на URL возврата, держите детали ошибок в логе.

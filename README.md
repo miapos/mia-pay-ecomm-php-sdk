@@ -197,13 +197,14 @@ After the payment is finalized, the MIA POS system will send a signed callback t
 
 One key signs the callbacks of all merchants of the bank, so a valid signature does not prove that the payment is yours. Before you ship:
 
-1. `formSignStringByResult()` accepts only the fields MIA POS signs (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). It throws `ValidationException` for any other field, for a value with `;` and when `terminalId`, `orderId`, `paymentId`, `status`, `amount` or `currency` is missing or empty. Answer HTTP 400 and stop. Do not use `;` in your `orderId`.
-2. The callback `paymentId` must be the one you saved for the order, and `terminalId` must be your terminal.
-3. Confirm the payment with `getPaymentStatus()`: status `SUCCESS`, the same `paymentId`, `terminalId`, `orderId`, amount and currency as your order. If the API cannot be reached or does not show the payment as finished yet (`CREATED`, `PENDING`), answer HTTP 503 and MIA POS sends the callback again later.
-4. Mark the order paid only while it waits for payment, under a lock on the order: the callback and the client's return can arrive at the same time.
-5. If the API shows a successful payment that you cannot apply, because the order is already closed (for example cancelled) or the payment does not match it, do not change the order. Add a note that only your staff can see, "payment received but not applied - check manually", log a warning and answer HTTP 200.
+1. Check first that the callback `terminalId` is your terminal and that `paymentId` is the one you saved for the order. Answer every refusal with the same HTTP 400 and keep the reason in your log only, so that a caller cannot learn which terminals and orders are yours. A forged callback then costs you no API request.
+2. `formSignStringByResult()` accepts only the fields MIA POS signs (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). It throws `ValidationException` for any other field, for a value with `;` and when `terminalId`, `orderId`, `paymentId`, `status`, `amount` or `currency` is missing or empty. Answer the same HTTP 400 and log this refusal as an error: if MIA POS starts sending a new field, every callback fails here until you update the SDK. Do not use `;` in your `orderId`.
+3. Verify the signature with the MIA POS public key kept in your cache: `getPublicKey()` fetches the key, `verifySignatureWithKey()` checks a signature with it. The key is not secret, but keep it where only your application can write: a key planted there would make forged callbacks pass. Fetch it again when it is a day old, or when a signature does not match a key fetched at least 5 minutes ago (MIA POS may have changed it), never more often: otherwise forged callbacks make you call the API on every request. `verifySignature()` fetches the key on every call.
+4. Confirm the payment with `getPaymentStatus()`: status `SUCCESS`, the same `paymentId`, `terminalId`, `orderId`, amount and currency as your order. If the API cannot be reached or does not show the payment as finished yet (`CREATED`, `PENDING`), answer HTTP 503 and MIA POS sends the callback again later.
+5. Mark the order paid only while it waits for payment, under a lock on the order: the callback and the client's return can arrive at the same time.
+6. If the API shows a successful payment that you cannot apply, because the order is already closed (for example cancelled, or paid by another payment: a possible double payment) or the payment does not match it, do not change the order. Add a note that only your staff can see, "payment received but not applied - check manually", log an error and answer HTTP 200.
 
-Example:
+Example (`examples/process_callback.php` has the full code, with `verifyWithCachedKey()`):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
@@ -216,47 +217,62 @@ $baseUrl = 'https://ecomm-test.miapos.md/';
 $merchantId = 'your_merchant_id';
 $secretKey = 'your_secret_key';
 $terminalId = 'your_terminal_id';
+$keyCacheFile = __DIR__ . '/var/mia_pos_public_key.json'; // only your application may write there
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
+
+// The same answer for every refusal; the reason goes to your log only
+function refuseCallback($reason, $level = 'warning')
+{
+    error_log("MIA POS callback refused [$level]: $reason");
+    http_response_code(400);
+    exit('Invalid callback');
+}
 
 // Read the callback body
 $callbackData = json_decode(file_get_contents('php://input'), true);
 
 if (!is_array($callbackData) || !isset($callbackData['result'], $callbackData['signature'])
-    || !is_array($callbackData['result'])) {
-    http_response_code(400);
-    exit('Invalid callback');
+    || !is_array($callbackData['result']) || !is_string($callbackData['signature'])) {
+    refuseCallback('invalid body');
 }
 
 $result = $callbackData['result'];
 
+// 1. Your terminal, and the paymentId you saved for the order
+$order = isset($result['orderId']) && is_scalar($result['orderId'])
+    ? getOrderFromDatabase((string)$result['orderId']) : null;
+
+if (!$order || !isset($result['terminalId'], $result['paymentId'])
+    || $result['terminalId'] !== $terminalId || !is_string($result['paymentId'])
+    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])) {
+    refuseCallback('not the payment of this order on this terminal');
+}
+
+// 2. Only the fields MIA POS signs; also checks that terminalId, orderId, paymentId, status, amount
+// and currency are present
 try {
-    // Also checks that terminalId, orderId, paymentId, status, amount and currency are present
     $signString = $sdk->formSignStringByResult($result);
-    $isValidSignature = $sdk->verifySignature($signString, $callbackData['signature']);
 } catch (ValidationException $e) {
-    http_response_code(400);
-    exit('Invalid callback');
+    refuseCallback('result not accepted, update the SDK if MIA POS added a field: ' . $e->getMessage(), 'error');
+}
+
+// 3. The signature, checked with the cached public key
+try {
+    $isValidSignature = verifyWithCachedKey($sdk, $signString, $callbackData['signature'], $keyCacheFile);
 } catch (ClientApiException $e) {
     http_response_code(503); // public key not available, MIA POS will retry
+    exit('Retry later');
+} catch (ValidationException $e) {
+    http_response_code(503); // the key the API returned cannot be used, MIA POS will retry
     exit('Retry later');
 }
 
 if (!$isValidSignature) {
-    http_response_code(400);
-    exit('Invalid callback');
+    refuseCallback('invalid signature');
 }
 
-// Fetch the order and the paymentId you saved for it
-$order = getOrderFromDatabase((string)$result['orderId']);
-
-if (!$order
-    || strtolower($result['paymentId']) !== strtolower($order['paymentId'])
-    || $result['terminalId'] !== $terminalId) {
-    http_response_code(400);
-    exit('Invalid callback');
-}
-
+// 4. The API
 if ($result['status'] === 'SUCCESS') {
     try {
         $payment = $sdk->getPaymentStatus($order['paymentId']);
@@ -273,11 +289,11 @@ if ($result['status'] === 'SUCCESS') {
 
     if (isPaymentConfirmed($payment, $order, $terminalId)) { // see section 3
         // Lock the order row (SELECT ... FOR UPDATE). If the order still waits for payment, mark it paid.
-        // If it is already closed (for example cancelled), leave it as it is, add a staff-only note
-        // "payment received but not applied - check manually" and log a warning.
+        // If it is already closed (for example cancelled, or paid by another payment), leave it as it is,
+        // add a staff-only note "payment received but not applied - check manually" and log an error.
     } elseif ($status === 'SUCCESS') {
         // Paid, but not as the order expects (amount, currency, terminal): leave the order as it is,
-        // add the same staff-only note and log a warning.
+        // add the same staff-only note and log an error.
     }
     // Any other final status leaves the order unchanged: a retry would get the same answer
 }
@@ -290,8 +306,9 @@ echo 'OK';
 
 1. Always test your integration in the **test environment** before going live.
 2. Ensure secure storage of your API credentials (`merchantId`, `secretKey`) and do not expose them in client-side code.
-3. `MiaPosSdk::SIGNED_RESULT_FIELDS` lists exactly the fields MIA POS signs in a callback `result`. When MIA POS adds a field there, the SDK list is updated in the same release; an older SDK refuses such callbacks with `ValidationException`.
+3. `MiaPosSdk::SIGNED_RESULT_FIELDS` lists exactly the fields MIA POS signs in a callback `result`. When MIA POS adds a field there, the SDK list is updated in the same release; an older SDK refuses such callbacks with `ValidationException`. Log these refusals as errors, so that you notice when you need to update.
 4. API requests time out after 5 seconds to connect and 10 seconds in total. A callback handler answers HTTP 503 in that case, and MIA POS sends the callback again.
+5. A `ValidationException` quotes at most 10 field names from the callback, each cut to 32 characters, with every character other than a letter, a digit, `_` or `-` replaced by `?`.
 
 ---
 
@@ -299,8 +316,10 @@ echo 'OK';
 
 ### 1.1.0
 
-- `formSignStringByResult()` accepts only the `result` object of a callback. It throws `ValidationException` for a field MIA POS does not sign, a value with `;`, a value that is not a string or a number, a non-numeric `amount`, and a missing or empty `terminalId`, `orderId`, `paymentId`, `status`, `amount` or `currency`. If your code passes anything else, for example the whole callback body, pass only `result`.
+- **Behaviour change - review before upgrade:** `formSignStringByResult()` accepts only the `result` object of a callback. It throws `ValidationException` for a field MIA POS does not sign, a value with `;`, a value that is not a string or a number, a non-numeric `amount`, and a missing or empty `terminalId`, `orderId`, `paymentId`, `status`, `amount` or `currency`. If your code passes anything else, for example the whole callback body, pass only `result`.
+- New `getPublicKey()` and `verifySignatureWithKey()`: verify callbacks with a public key you keep in a cache instead of fetching it for every callback, as `verifySignature()` does.
 - `verifySignature()` throws `ValidationException` when the signature is not a non-empty string.
+- `ValidationException` messages quote at most 10 field names from the callback, shortened and with unexpected characters replaced.
 - API requests time out: 5 seconds to connect, 10 seconds in total.
 - `getPaymentStatus()` URL-encodes the payment id.
-- README and examples: confirm a callback with `getPaymentStatus()` before you ship, check a random token on the return URLs, keep error details in your log.
+- README and examples: check `terminalId` and `paymentId` before the signature and answer every refusal with the same HTTP 400, verify the signature with a cached public key, confirm a callback with `getPaymentStatus()` before you ship, log refusals of unknown fields as errors, check a random token on the return URLs, keep error details in your log.
