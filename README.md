@@ -205,7 +205,7 @@ One key signs the callbacks of all merchants of the bank, so a valid signature d
 5. Mark the order paid only while it waits for payment, under a lock on the order: the callback and the client's return can arrive at the same time.
 6. If the API shows a successful payment that you cannot apply, because the order is already closed (for example cancelled, or paid by another payment: a possible double payment) or the payment does not match it, do not change the order. Add a note that only your staff can see, "payment received but not applied - check manually", log an error and answer HTTP 200.
 
-Example (`examples/process_callback.php` in this repository has the full code, with `verifyWithCachedKey()`; the files in `examples/` show how to call the SDK, are not installed by Composer and are not meant to be deployed on a web server):
+Example (`examples/process_callback.php` in this repository has the full code, with `verifyWithCachedKey()`; the files in `examples/` show how to call the SDK, are not included in the Composer dist package and are not meant to be deployed on a web server):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
@@ -323,6 +323,7 @@ This is a security release. It is numbered 1.1.0, not 2.0.0, so that projects th
 - **The signed field set is fixed:** `MiaPosSdk::SIGNED_RESULT_FIELDS` lists the fields MIA POS signs today. If MIA POS adds a signed field, callbacks with it are refused until you install the SDK release that adds it; the MIA POS plugins for CS-Cart and OpenCart carry their own copy of the list and are released together with the SDK.
 - `verifySignatureWithKey()` decodes the signature in strict base64 mode and returns `false` for a signature that is not valid base64, instead of decoding the characters it can.
 - Composer requires the `openssl` extension, which the signature check uses.
+- `examples/` is no longer in the Composer dist package (`.gitattributes` leaves it out, with `tests/`); read the examples in the repository.
 - New `getPublicKey()` and `verifySignatureWithKey()`: verify callbacks with a public key you keep in a cache instead of fetching it for every callback, as `verifySignature()` does.
 - `verifySignature()` throws `ValidationException` when the signature is not a non-empty string.
 - `ValidationException` messages quote at most 10 field names from the callback, shortened and with unexpected characters replaced.

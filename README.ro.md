@@ -205,7 +205,7 @@ Aceeași cheie semnează callback-urile tuturor comercianților băncii, deci o 
 5. Marcați comanda ca achitată doar cât timp așteaptă plata și sub un lock pe comandă: callback-ul și revenirea clientului pot sosi în același timp.
 6. Dacă API-ul arată o plată reușită pe care nu o puteți aplica, pentru că comanda este deja închisă (de exemplu anulată sau achitată cu altă plată: o posibilă plată dublă) sau plata nu corespunde comenzii, nu modificați comanda. Adăugați o notă vizibilă doar personalului dvs., „plata a fost primită, dar nu a fost aplicată - verificați manual”, scrieți o eroare în log și întoarceți HTTP 200.
 
-Exemplu (codul complet, cu `verifyWithCachedKey()`, este în `examples/process_callback.php` din acest repository; fișierele din `examples/` arată cum se apelează SDK-ul, nu sunt instalate de Composer și nu sunt făcute pentru a fi publicate pe un server web):
+Exemplu (codul complet, cu `verifyWithCachedKey()`, este în `examples/process_callback.php` din acest repository; fișierele din `examples/` arată cum se apelează SDK-ul, nu sunt incluse în pachetul dist Composer și nu sunt făcute pentru a fi publicate pe un server web):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
@@ -324,6 +324,7 @@ Aceasta este o versiune de securitate. Are numărul 1.1.0, nu 2.0.0, ca proiecte
 - **Setul de câmpuri semnate este fix:** `MiaPosSdk::SIGNED_RESULT_FIELDS` conține câmpurile pe care MIA POS le semnează astăzi. Dacă MIA POS adaugă un câmp semnat, callback-urile cu el sunt refuzate până instalați versiunea SDK care îl adaugă; modulele MIA POS pentru CS-Cart și OpenCart au propria copie a listei și se lansează împreună cu SDK-ul.
 - `verifySignatureWithKey()` decodează semnătura în modul base64 strict și întoarce `false` pentru o semnătură care nu este base64 valid, în loc să decodeze caracterele pe care le poate.
 - Composer cere extensia `openssl`, pe care o folosește verificarea semnăturii.
+- `examples/` nu mai este în pachetul dist Composer (`.gitattributes` îl exclude, împreună cu `tests/`); citiți exemplele în repository.
 - Metode noi `getPublicKey()` și `verifySignatureWithKey()`: verificați callback-urile cu o cheie publică păstrată în cache, în loc să o obțineți la fiecare callback, cum face `verifySignature()`.
 - `verifySignature()` aruncă `ValidationException` când semnătura nu este un șir nevid.
 - Mesajele `ValidationException` citează cel mult 10 nume de câmpuri din callback, scurtate și cu caracterele neașteptate înlocuite.

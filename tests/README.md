@@ -1,6 +1,6 @@
 # Tests
 
-Tests of the SDK. They are not part of the package: `.gitattributes` leaves `tests/` out of the archives Composer installs.
+Tests of the SDK. They are not part of the package: `.gitattributes` leaves `tests/` out of the Composer dist package.
 
 - `sdk_test.php` runs the callback checks of `src/MiaPosSdk.php` (`formSignStringByResult()`, `verifySignature()`, `verifySignatureWithKey()`, `getPublicKey()`) with a stubbed API client (`stubs/`) that returns the test public key.
 - `net_test.php` runs the HTTP clients of `src/` against a local fake API (`fake_server.php` on 127.0.0.1:8099): the payment id is encoded in the URL, and a request to a server that does not answer ends after about 10 seconds. This part takes about 20 seconds.
@@ -14,6 +14,8 @@ From the repository root, on PHP 7.2 and 8.3, without network access (the exampl
 docker run --rm --network none -v "$PWD":/m:ro php:7.2-cli sh /m/tests/run.sh /m
 docker run --rm --network none -v "$PWD":/m:ro php:8.3-cli sh /m/tests/run.sh /m
 ```
+
+To run these tests against the SDK of an older commit, check that commit out and pass its tree: `git worktree add /tmp/old <commit>`, then `sh tests/run.sh /tmp/old`. An archive made with `git archive` does not do: it leaves `tests/` and `examples/` out.
 
 The last line is `ALL PASSED` and the exit code is 0 when every check passes; a failed check is printed as a `FAIL` line with what was expected.
 
