@@ -205,7 +205,7 @@ One key signs the callbacks of all merchants of the bank, so a valid signature d
 5. Mark the order paid only while it waits for payment, under a lock on the order: the callback and the client's return can arrive at the same time.
 6. If the API shows a successful payment that you cannot apply, because the order is already closed (for example cancelled, or paid by another payment: a possible double payment) or the payment does not match it, do not change the order. Add a note that only your staff can see, "payment received but not applied - check manually", log an error and answer HTTP 200.
 
-Example (`examples/process_callback.php` has the full code, with `verifyWithCachedKey()`; the files in `examples/` show how to call the SDK and are not meant to be deployed on a web server):
+Example (`examples/process_callback.php` in this repository has the full code, with `verifyWithCachedKey()`; the files in `examples/` show how to call the SDK, are not installed by Composer and are not meant to be deployed on a web server):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';

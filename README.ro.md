@@ -205,7 +205,7 @@ Aceeași cheie semnează callback-urile tuturor comercianților băncii, deci o 
 5. Marcați comanda ca achitată doar cât timp așteaptă plata și sub un lock pe comandă: callback-ul și revenirea clientului pot sosi în același timp.
 6. Dacă API-ul arată o plată reușită pe care nu o puteți aplica, pentru că comanda este deja închisă (de exemplu anulată sau achitată cu altă plată: o posibilă plată dublă) sau plata nu corespunde comenzii, nu modificați comanda. Adăugați o notă vizibilă doar personalului dvs., „plata a fost primită, dar nu a fost aplicată - verificați manual”, scrieți o eroare în log și întoarceți HTTP 200.
 
-Exemplu (codul complet, cu `verifyWithCachedKey()`, este în `examples/process_callback.php`; fișierele din `examples/` arată cum se apelează SDK-ul și nu sunt făcute pentru a fi publicate pe un server web):
+Exemplu (codul complet, cu `verifyWithCachedKey()`, este în `examples/process_callback.php` din acest repository; fișierele din `examples/` arată cum se apelează SDK-ul, nu sunt instalate de Composer și nu sunt făcute pentru a fi publicate pe un server web):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
