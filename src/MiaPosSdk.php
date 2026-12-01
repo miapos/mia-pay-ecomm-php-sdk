@@ -129,7 +129,28 @@ class MiaPosSdk
     }
 
     /**
-     * Verifies the signature of a payment result.
+     * Fetches the public key MIA POS signs callbacks with (base64 DER, without the PEM header). The key is
+     * not secret: cache it. Fetch it again when it is older than a day, or when a signature does not match a
+     * cached key that is at least 5 minutes old (MIA POS may have changed the key); never on every request,
+     * so forged callbacks cannot make you call the API.
+     *
+     * @return string
+     *
+     * @throws ValidationException If the API answer holds no key.
+     * @throws ClientApiException If there is an API error during the request.
+     */
+    public function getPublicKey()
+    {
+        $publicKey = $this->apiClient->getPublicKey($this->getAccessToken());
+        if (!is_string($publicKey) || $publicKey === '') {
+            throw new ValidationException('Public key is missing in the response.');
+        }
+        return $publicKey;
+    }
+
+    /**
+     * Verifies the signature of a payment result with a public key fetched from the API now. A callback
+     * handler should keep the key instead: see getPublicKey() and verifySignatureWithKey().
      *
      * @param string $result_str The result string to verify.
      * @param string $signature The provided signature.
@@ -141,27 +162,34 @@ class MiaPosSdk
      */
     public function verifySignature($result_str, $signature)
     {
-        if (empty($result_str)) {
-            throw new ValidationException('Result string is required.');
+        self::checkSignatureInput($result_str, $signature);
+        return $this->verifySignatureWithKey($result_str, $signature, $this->getPublicKey());
+    }
+
+    /**
+     * Verifies the signature of a payment result with a public key you already have (from getPublicKey()),
+     * without calling the API.
+     *
+     * @param string $result_str The result string to verify.
+     * @param string $signature The provided signature.
+     * @param string $publicKey The key as getPublicKey() returns it.
+     *
+     * @return bool True if the signature is valid; otherwise, false.
+     *
+     * @throws ValidationException If a parameter is missing or the key cannot be parsed.
+     */
+    public function verifySignatureWithKey($result_str, $signature, $publicKey)
+    {
+        self::checkSignatureInput($result_str, $signature);
+        if (!is_string($publicKey) || $publicKey === '') {
+            throw new ValidationException('Public key is required.');
         }
-
-        if (!is_string($signature) || $signature === '') {
-            throw new ValidationException('Signature is required.');
-        }
-
-        $token = $this->getAccessToken();
-        $publicKey = $this->apiClient->getPublicKey($token);
-
-        if (!isset($publicKey)) {
-            throw new ValidationException('Public key is missing in the response.');
-        }
-
 
         $publicKeyPem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split($publicKey, 64, "\n") . "-----END PUBLIC KEY-----";
         $publicKeyResource = openssl_pkey_get_public($publicKeyPem);
 
         if ($publicKeyResource === false) {
-            throw new ValidationException("Failed to parse the public key {$publicKeyPem}");
+            throw new ValidationException('Failed to parse the public key.');
         }
 
         $decodedSignature = base64_decode($signature);
@@ -181,6 +209,20 @@ class MiaPosSdk
         }
 
         return $verified === 1;
+    }
+
+    /**
+     * @throws ValidationException If the result string is empty or the signature is not a non-empty string.
+     */
+    private static function checkSignatureInput($result_str, $signature)
+    {
+        if (empty($result_str)) {
+            throw new ValidationException('Result string is required.');
+        }
+
+        if (!is_string($signature) || $signature === '') {
+            throw new ValidationException('Signature is required.');
+        }
     }
 
     /**
