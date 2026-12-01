@@ -35,6 +35,13 @@ class MiaPosSdk
     ];
 
     /**
+     * Limits of the field names a ValidationException quotes from a result: the names come from the request
+     * (see quoteFieldNames()).
+     */
+    const MAX_QUOTED_FIELDS = 10;
+    const MAX_QUOTED_NAME = 32;
+
+    /**
      * @var MiaPosSdk|null Singleton instance of the SDK
      */
     private static $instance = null;
@@ -259,9 +266,10 @@ class MiaPosSdk
         }
 
         if (!empty($invalidFields)) {
+            $quoted = self::quoteFieldNames($invalidFields);
             throw new ValidationException(
-                'Result data has fields that MIA POS does not sign or values that cannot be signed: ' . implode(', ', $invalidFields),
-                $invalidFields
+                'Result data has fields that MIA POS does not sign or values that cannot be signed: ' . implode(', ', $quoted),
+                $quoted
             );
         }
 
@@ -295,6 +303,26 @@ class MiaPosSdk
         );
 
         return $result_str;
+    }
+
+    /**
+     * Field names of the request as a ValidationException may quote them: at most MAX_QUOTED_FIELDS names,
+     * then '...'; each one cut to MAX_QUOTED_NAME characters, other characters than letters, digits, '_' and
+     * '-' replaced by '?'.
+     *
+     * @param string[] $names
+     * @return string[]
+     */
+    private static function quoteFieldNames(array $names)
+    {
+        $quoted = [];
+        foreach (array_slice($names, 0, self::MAX_QUOTED_FIELDS) as $name) {
+            $quoted[] = substr(preg_replace('/[^A-Za-z0-9_-]/', '?', (string)$name), 0, self::MAX_QUOTED_NAME);
+        }
+        if (count($names) > self::MAX_QUOTED_FIELDS) {
+            $quoted[] = '...';
+        }
+        return $quoted;
     }
 
     /**
