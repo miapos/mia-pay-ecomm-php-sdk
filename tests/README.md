@@ -4,7 +4,7 @@ Tests of the SDK. They are not part of the package: `.gitattributes` leaves `tes
 
 - `sdk_test.php` runs the callback checks of `src/MiaPosSdk.php` (`formSignStringByResult()`, `verifySignature()`, `verifySignatureWithKey()`, `getPublicKey()`) with a stubbed API client (`stubs/`) that returns the test public key.
 - `net_test.php` runs the HTTP clients of `src/` against a local fake API (`fake_server.php` on 127.0.0.1:8099): the payment id is encoded in the URL, and a request to a server that does not answer ends after about 10 seconds. This part takes about 20 seconds.
-- `examples_test.php` serves a temporary copy of `src/` and `examples/` with `php -S` on 127.0.0.1:8098 and checks what the examples answer when the MIA POS API cannot be reached: a generic text with the right HTTP status, the details in the PHP error log, no second key fetch within a minute, and a callback with a field MIA POS does not sign refused and logged as an error.
+- `examples_test.php` serves a temporary copy of `src/` and `examples/` with `php -S` on 127.0.0.1:8098 and checks what the examples answer when the MIA POS API cannot be reached: a generic text with the right HTTP status, the details in the PHP error log, no second key fetch within a minute, and a callback with a field MIA POS does not sign refused and logged as an error. With the test key cached, a signed SUCCESS callback must get a real HTTP 503 when the API cannot be reached and when the fake API shows the payment not finished yet: the server runs with output buffering off, so anything the example printed before its answer would leave the status at 200.
 
 ## Running
 
