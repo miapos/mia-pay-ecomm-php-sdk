@@ -13,6 +13,12 @@ use Finergy\MiaPosSdk\Exceptions\ClientApiException;
  */
 class MiaPosApiClient
 {
+    /** Seconds allowed to open the connection to Mia POS. */
+    const CONNECT_TIMEOUT_SECONDS = 5;
+
+    /** Seconds allowed for the whole request, so a slow API cannot hold a shop worker. */
+    const REQUEST_TIMEOUT_SECONDS = 10;
+
     private $baseUrl;
 
     public function __construct($baseUrl)
@@ -50,7 +56,7 @@ class MiaPosApiClient
      */
     public function getPaymentStatus($token, $paymentId)
     {
-        $url = $this->baseUrl . '/ecomm/api/v1/payment/' . $paymentId;
+        $url = $this->baseUrl . '/ecomm/api/v1/payment/' . rawurlencode((string)$paymentId);
         return $this->sendRequest('GET', $url, [], $token);
     }
 
@@ -98,7 +104,8 @@ class MiaPosApiClient
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 60);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, self::CONNECT_TIMEOUT_SECONDS);
+        curl_setopt($ch, CURLOPT_TIMEOUT, self::REQUEST_TIMEOUT_SECONDS);
 
         $headers = ['Content-Type: application/json'];
 
