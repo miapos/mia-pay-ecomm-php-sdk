@@ -1,0 +1,33 @@
+#!/bin/sh
+# Runs the SDK tests: the callback checks of src/MiaPosSdk.php, the HTTP clients against a local fake API
+# (127.0.0.1:8099) and the examples served by `php -S` (127.0.0.1:8098). Run it without network access: the
+# examples must not reach the MIA POS API. Test RSA keys are generated for the run and removed after it.
+# Usage: sh tests/run.sh [SDK tree, default: this checkout]
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+tree=${1:-$(dirname "$here")}
+if [ ! -f "$tree/src/MiaPosSdk.php" ]; then
+  echo "not an SDK tree: $tree" >&2
+  exit 2
+fi
+keys=$(mktemp -d)
+H_KEYS_DIR=$keys
+H_FAKE_LOG=$keys/requests.log
+export H_KEYS_DIR H_FAKE_LOG
+srv=
+cleanup() {
+  if [ -n "$srv" ]; then kill "$srv" 2>/dev/null; fi
+  rm -rf "$keys"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+php "$here/genkey.php" "$keys" && php "$here/genkey.php" "$keys" other_ || exit 1
+rc=0
+php "$here/sdk_test.php" "$tree" || rc=1
+php -S 127.0.0.1:8099 "$here/fake_server.php" >/dev/null 2>&1 &
+srv=$!
+sleep 1
+php "$here/net_test.php" "$tree" || rc=1
+php "$here/examples_test.php" "$tree" || rc=1
+if [ $rc -eq 0 ]; then echo "ALL PASSED (SDK, PHP $(php -r 'echo PHP_VERSION;'))"; else echo "FAILED (SDK)"; fi
+exit $rc
