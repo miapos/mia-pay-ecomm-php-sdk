@@ -32,7 +32,7 @@ $terminalId = 'TRMW0001'; // Replace with your Terminal ID
 // The MIA POS public key is not secret: keep it between callbacks instead of fetching it every time. Keep it
 // where only your application can write (not a shared temporary directory): a key put there by someone else
 // would make forged callbacks pass.
-$keyCacheFile = __DIR__ . '/mia_pos_public_key.json';
+$keyCacheFile = __DIR__ . '/var/mia_pos_public_key.json';
 const KEY_MAX_AGE = 86400;        // fetch the key again when it is a day old
 const KEY_MIN_REFETCH_AGE = 300;  // or when a signature does not match a key at least 5 minutes old
 
@@ -45,14 +45,35 @@ $order = [
 ];
 
 /**
+ * Ends the request with an HTTP status and a short text. MIA POS sends the callback again after 503.
+ */
+function answer($httpCode, $text)
+{
+    http_response_code($httpCode);
+    echo $text . "\n";
+    exit;
+}
+
+/**
  * Refuses the callback: answer HTTP 400. Every refusal gets the same answer, so a caller cannot tell which
  * terminals or orders are yours; the reason goes to your log only.
  */
 function refuseCallback($reason, $level = 'warning')
 {
     error_log("Mia POS example [$level]: callback refused: $reason");
-    echo "Invalid callback.\n"; // answer HTTP 400
-    exit;
+    answer(400, 'Invalid callback.');
+}
+
+/**
+ * Writes the key cache. Without it every callback fetches the key, so a failure is logged as an error.
+ */
+function saveKeyCache($keyCacheFile, array $data)
+{
+    $dir = dirname($keyCacheFile);
+    if ((!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir))
+        || @file_put_contents($keyCacheFile, json_encode($data), LOCK_EX) === false) {
+        error_log('Mia POS example [error]: the public key cache cannot be written: ' . $keyCacheFile);
+    }
 }
 
 /**
@@ -78,7 +99,7 @@ function verifyWithCachedKey(MiaPosSdk $sdk, $signString, $signature, $keyCacheF
     }
     $publicKey = $sdk->getPublicKey(); // ClientApiException: answer HTTP 503, MIA POS retries
     $isValid = $sdk->verifySignatureWithKey($signString, $signature, $publicKey);
-    file_put_contents($keyCacheFile, json_encode(['key' => $publicKey, 'fetchedAt' => time()]), LOCK_EX);
+    saveKeyCache($keyCacheFile, ['key' => $publicKey, 'fetchedAt' => time()]);
     return $isValid;
 }
 
@@ -117,8 +138,7 @@ try {
     echo "Signature verification: VALID\n";
 
     if ($result['status'] !== 'SUCCESS') {
-        echo "Payment is not successful: nothing to ship\n";
-        die;
+        answer(200, 'Payment is not successful: nothing to ship');
     }
 
     // Step 6: Before shipping, confirm the payment with the API. It answers only your own payments.
@@ -127,8 +147,7 @@ try {
 
     $apiStatus = isset($payment['status']) ? $payment['status'] : '';
     if (!in_array($apiStatus, ['SUCCESS', 'FAILED', 'DECLINED', 'EXPIRED'], true)) {
-        echo "Payment not finished in MIA POS yet\n"; // answer HTTP 503, MIA POS retries
-        die;
+        answer(503, 'Payment not finished in MIA POS yet'); // MIA POS retries
     }
 
     $confirmed = isset($payment['paymentId'], $payment['status'], $payment['terminalId'], $payment['orderId'], $payment['amount'], $payment['currency'])
@@ -141,25 +160,23 @@ try {
 
     if ($confirmed) {
         // Lock the order row first: the callback and the client's return can arrive at the same time
-        echo "Payment confirmed: mark the order paid if it still waits for payment\n";
-    } else {
-        // Log it as an error and add a note for your staff: a payment MIA POS shows as successful is not applied
-        error_log('Mia POS example [error]: payment ' . $order['paymentId'] . ' not confirmed by the API, order unchanged');
-        echo "Payment not confirmed by the API: order unchanged\n"; // answer HTTP 200
+        answer(200, 'Payment confirmed: mark the order paid if it still waits for payment');
     }
+    // Log it as an error and add a note for your staff: a payment MIA POS shows as successful is not applied
+    error_log('Mia POS example [error]: payment ' . $order['paymentId'] . ' not confirmed by the API, order unchanged');
+    answer(200, 'Payment not confirmed by the API: order unchanged');
 } catch (ClientApiException $e) {
     // API-related error: answer HTTP 503 so that MIA POS retries. The message can hold the API URL and
     // response: keep it in your log only.
     error_log('Mia POS example: API error: ' . $e->getMessage());
-    echo "The payment service is not available.\n";
+    answer(503, 'The payment service is not available.');
 } catch (ValidationException $e) {
     // The SDK is not configured, or the public key the API returned is missing or cannot be parsed: answer
     // HTTP 503, MIA POS retries
     error_log('Mia POS example: SDK error: ' . $e->getMessage());
-    echo "The payment service is not available.\n";
+    answer(503, 'The payment service is not available.');
 } catch (Exception $e) {
     // Other errors: answer HTTP 500
     error_log('Mia POS example: error: ' . $e->getMessage());
-    echo "The callback could not be processed.\n";
+    answer(500, 'The callback could not be processed.');
 }
-die;
