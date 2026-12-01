@@ -200,12 +200,12 @@ One key signs the callbacks of all merchants of the bank, so a valid signature d
 
 1. Check first that the callback `terminalId` is your terminal and that `paymentId` is the one you saved for the order. Answer every refusal with the same HTTP 400 and keep the reason in your log only, so that a caller cannot learn which terminals and orders are yours. A forged callback then costs you no API request.
 2. `formSignStringByResult()` accepts only the fields MIA POS signs (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). It throws `ValidationException` for any other field, for a value with `;` and when `terminalId`, `orderId`, `paymentId`, `status`, `amount` or `currency` is missing or empty. Answer the same HTTP 400 and log this refusal as an error: if MIA POS starts sending a new field, every callback fails here until you update the SDK. Do not use `;` in your `orderId`.
-3. Verify the signature with the MIA POS public key kept in your cache: `getPublicKey()` fetches the key, `verifySignatureWithKey()` checks a signature with it. The key is not secret, but keep it where only your application can write: a key planted there would make forged callbacks pass. Fetch it again when it is a day old, or when a signature does not match a key fetched at least 5 minutes ago (MIA POS may have changed it), never more often: otherwise forged callbacks make you call the API on every request. After a failed fetch, do not fetch again for a minute and answer HTTP 503 meanwhile. `verifySignature()` fetches the key on every call.
+3. Verify the signature with the MIA POS public key kept in your cache: `getPublicKey()` fetches the key, `verifySignatureWithKey()` checks a signature with it. The key is not secret, but keep it where only your application can write: a key planted there would make forged callbacks pass. Keep the cache outside the web root. Fetch it again when it is a day old, or when a signature does not match a key fetched at least 5 minutes ago (MIA POS may have changed it), never more often: otherwise forged callbacks make you call the API on every request. After a failed fetch, do not fetch again for a minute and answer HTTP 503 meanwhile. `verifySignature()` fetches the key on every call.
 4. Confirm the payment with `getPaymentStatus()`: status `SUCCESS`, the same `paymentId`, `terminalId`, `orderId`, amount and currency as your order. If the API cannot be reached or does not show the payment as finished yet (`CREATED`, `PENDING`), answer HTTP 503 and MIA POS sends the callback again later.
 5. Mark the order paid only while it waits for payment, under a lock on the order: the callback and the client's return can arrive at the same time.
 6. If the API shows a successful payment that you cannot apply, because the order is already closed (for example cancelled, or paid by another payment: a possible double payment) or the payment does not match it, do not change the order. Add a note that only your staff can see, "payment received but not applied - check manually", log an error and answer HTTP 200.
 
-Example (`examples/process_callback.php` has the full code, with `verifyWithCachedKey()`):
+Example (`examples/process_callback.php` has the full code, with `verifyWithCachedKey()`; the files in `examples/` show how to call the SDK and are not meant to be deployed on a web server):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
@@ -218,7 +218,7 @@ $baseUrl = 'https://ecomm-test.miapos.md/';
 $merchantId = 'your_merchant_id';
 $secretKey = 'your_secret_key';
 $terminalId = 'your_terminal_id';
-$keyCacheFile = __DIR__ . '/var/mia_pos_public_key.json'; // only your application may write there
+$keyCacheFile = '/path/outside/the/web/root/mia_pos_public_key.json'; // only your application may write there
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
@@ -328,4 +328,4 @@ This is a security release. It is numbered 1.1.0, not 2.0.0, so that projects th
 - `ValidationException` messages quote at most 10 field names from the callback, shortened and with unexpected characters replaced.
 - **Behaviour change:** API requests time out: 5 seconds to connect, 10 seconds in total. Before, a request waited up to 60 seconds to connect and had no limit in total.
 - `getPaymentStatus()` URL-encodes the payment id.
-- README and examples: check `terminalId` and `paymentId` before the signature and answer every refusal with the same HTTP 400, verify the signature with a cached public key and wait a minute after a failed key fetch, confirm a callback with `getPaymentStatus()` before you ship, log refusals of unknown fields as errors, check a random token on the return URLs, keep error details in your log. The callback example sets the HTTP status of every answer (400, 503, 500, 200) and keeps the key in `var/mia_pos_public_key.json`.
+- README and examples: check `terminalId` and `paymentId` before the signature and answer every refusal with the same HTTP 400, verify the signature with a cached public key and wait a minute after a failed key fetch, confirm a callback with `getPaymentStatus()` before you ship, log refusals of unknown fields as errors, check a random token on the return URLs, keep error details in your log. The callback example sets the HTTP status of every answer (400, 503, 500, 200) and keeps the key in `examples/var/mia_pos_public_key.json`, which Git ignores. Keep your own key cache outside the web root, and do not deploy `examples/`.

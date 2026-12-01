@@ -200,12 +200,12 @@ Aceeași cheie semnează callback-urile tuturor comercianților băncii, deci o 
 
 1. Verificați mai întâi că `terminalId` din callback este terminalul dvs. și că `paymentId` este cel salvat pentru comandă. Întoarceți același HTTP 400 la orice refuz și păstrați motivul doar în log, ca cel care trimite cererea să nu afle ce terminale și comenzi sunt ale dvs. Un callback fals nu vă costă atunci nicio cerere către API.
 2. `formSignStringByResult()` acceptă doar câmpurile semnate de MIA POS (`amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`). Aruncă `ValidationException` pentru orice alt câmp, pentru o valoare cu `;` și când `terminalId`, `orderId`, `paymentId`, `status`, `amount` sau `currency` lipsește sau este gol. Întoarceți același HTTP 400 și scrieți acest refuz în log ca eroare: dacă MIA POS începe să trimită un câmp nou, fiecare callback va fi refuzat aici până când actualizați SDK-ul. Nu folosiți `;` în `orderId`.
-3. Verificați semnătura cu cheia publică MIA POS păstrată în cache-ul dvs.: `getPublicKey()` obține cheia, `verifySignatureWithKey()` verifică semnătura cu ea. Cheia nu este secretă, dar păstrați-o acolo unde doar aplicația dvs. poate scrie: o cheie pusă acolo de altcineva ar face să treacă callback-uri false. Obțineți-o din nou când are o zi sau când o semnătură nu corespunde unei chei obținute cu cel puțin 5 minute în urmă (MIA POS ar fi putut să o schimbe), niciodată mai des: altfel callback-urile false vă fac să apelați API-ul la fiecare cerere. După o obținere eșuată, nu încercați din nou timp de un minut și răspundeți între timp cu HTTP 503. `verifySignature()` obține cheia la fiecare apel.
+3. Verificați semnătura cu cheia publică MIA POS păstrată în cache-ul dvs.: `getPublicKey()` obține cheia, `verifySignatureWithKey()` verifică semnătura cu ea. Cheia nu este secretă, dar păstrați-o acolo unde doar aplicația dvs. poate scrie: o cheie pusă acolo de altcineva ar face să treacă callback-uri false. Păstrați cache-ul în afara rădăcinii web. Obțineți-o din nou când are o zi sau când o semnătură nu corespunde unei chei obținute cu cel puțin 5 minute în urmă (MIA POS ar fi putut să o schimbe), niciodată mai des: altfel callback-urile false vă fac să apelați API-ul la fiecare cerere. După o obținere eșuată, nu încercați din nou timp de un minut și răspundeți între timp cu HTTP 503. `verifySignature()` obține cheia la fiecare apel.
 4. Confirmați plata cu `getPaymentStatus()`: status `SUCCESS`, același `paymentId`, `terminalId`, `orderId`, aceeași sumă și valută ca în comandă. Dacă API-ul nu răspunde sau nu arată încă plata ca finalizată (`CREATED`, `PENDING`), întoarceți HTTP 503, iar MIA POS va retrimite callback-ul mai târziu.
 5. Marcați comanda ca achitată doar cât timp așteaptă plata și sub un lock pe comandă: callback-ul și revenirea clientului pot sosi în același timp.
 6. Dacă API-ul arată o plată reușită pe care nu o puteți aplica, pentru că comanda este deja închisă (de exemplu anulată sau achitată cu altă plată: o posibilă plată dublă) sau plata nu corespunde comenzii, nu modificați comanda. Adăugați o notă vizibilă doar personalului dvs., „plata a fost primită, dar nu a fost aplicată - verificați manual”, scrieți o eroare în log și întoarceți HTTP 200.
 
-Exemplu (codul complet, cu `verifyWithCachedKey()`, este în `examples/process_callback.php`):
+Exemplu (codul complet, cu `verifyWithCachedKey()`, este în `examples/process_callback.php`; fișierele din `examples/` arată cum se apelează SDK-ul și nu sunt făcute pentru a fi publicate pe un server web):
 
 ```php
 require_once __DIR__ . '/src/MiaPosSdk.php';
@@ -218,7 +218,7 @@ $baseUrl = 'https://ecomm-test.miapos.md/';
 $merchantId = 'merchantul_dvs';
 $secretKey = 'cheia_secretă';
 $terminalId = 'terminalul_dvs';
-$keyCacheFile = __DIR__ . '/var/mia_pos_public_key.json'; // doar aplicația dvs. poate scrie acolo
+$keyCacheFile = '/path/outside/the/web/root/mia_pos_public_key.json'; // doar aplicația dvs. poate scrie acolo
 
 $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
@@ -329,4 +329,4 @@ Aceasta este o versiune de securitate. Are numărul 1.1.0, nu 2.0.0, ca proiecte
 - Mesajele `ValidationException` citează cel mult 10 nume de câmpuri din callback, scurtate și cu caracterele neașteptate înlocuite.
 - **Schimbare de comportament:** cererile către API au timeout: 5 secunde pentru conectare, 10 secunde în total. Înainte, o cerere aștepta conectarea până la 60 de secunde și nu avea limită în total.
 - `getPaymentStatus()` codifică id-ul plății în URL.
-- README și exemplele: verificați `terminalId` și `paymentId` înainte de semnătură și întoarceți același HTTP 400 la orice refuz, verificați semnătura cu o cheie publică din cache și așteptați un minut după o obținere eșuată a cheii, confirmați callback-ul cu `getPaymentStatus()` înainte de livrare, scrieți în log ca erori refuzurile câmpurilor necunoscute, verificați un token aleatoriu pe URL-urile de revenire, păstrați detaliile erorilor în log. Exemplul de callback setează statusul HTTP al fiecărui răspuns (400, 503, 500, 200) și păstrează cheia în `var/mia_pos_public_key.json`.
+- README și exemplele: verificați `terminalId` și `paymentId` înainte de semnătură și întoarceți același HTTP 400 la orice refuz, verificați semnătura cu o cheie publică din cache și așteptați un minut după o obținere eșuată a cheii, confirmați callback-ul cu `getPaymentStatus()` înainte de livrare, scrieți în log ca erori refuzurile câmpurilor necunoscute, verificați un token aleatoriu pe URL-urile de revenire, păstrați detaliile erorilor în log. Exemplul de callback setează statusul HTTP al fiecărui răspuns (400, 503, 500, 200) și păstrează cheia în `examples/var/mia_pos_public_key.json`, pe care Git o ignoră. Păstrați propriul cache al cheii în afara rădăcinii web și nu publicați `examples/`.

@@ -30,8 +30,9 @@ $secretKey = 'YOUR_SECRET_KEY';   // Replace with your Secret Key; keep it out o
 $terminalId = 'TRMW0001'; // Replace with your Terminal ID
 
 // The MIA POS public key is not secret: keep it between callbacks instead of fetching it every time. Keep it
-// where only your application can write (not a shared temporary directory): a key put there by someone else
-// would make forged callbacks pass.
+// outside the web root, where only your application can write (not a shared temporary directory): a key put
+// there by someone else would make forged callbacks pass. examples/var/ is for this example only: the
+// examples are not meant to be deployed on a web server.
 $keyCacheFile = __DIR__ . '/var/mia_pos_public_key.json';
 const KEY_MAX_AGE = 86400;        // fetch the key again when it is a day old
 const KEY_MIN_REFETCH_AGE = 300;  // or when a signature does not match a key at least 5 minutes old
