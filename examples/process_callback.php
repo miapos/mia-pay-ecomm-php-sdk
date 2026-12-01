@@ -29,6 +29,13 @@ $merchantId = 'YOUR_MERCHANT_ID'; // Replace with your Merchant ID
 $secretKey = 'YOUR_SECRET_KEY';   // Replace with your Secret Key; keep it out of source control
 $terminalId = 'TRMW0001'; // Replace with your Terminal ID
 
+// The MIA POS public key is not secret: keep it between callbacks instead of fetching it every time. Keep it
+// where only your application can write (not a shared temporary directory): a key put there by someone else
+// would make forged callbacks pass.
+$keyCacheFile = __DIR__ . '/mia_pos_public_key.json';
+const KEY_MAX_AGE = 86400;        // fetch the key again when it is a day old
+const KEY_MIN_REFETCH_AGE = 300;  // or when a signature does not match a key at least 5 minutes old
+
 // The order as stored in your database when the payment was created (replace with your lookup)
 $order = [
     'orderId' => '108',
@@ -37,44 +44,79 @@ $order = [
     'currency' => 'MDL',
 ];
 
+/**
+ * Refuses the callback: answer HTTP 400. Every refusal gets the same answer, so a caller cannot tell which
+ * terminals or orders are yours; the reason goes to your log only.
+ */
+function refuseCallback($reason, $level = 'warning')
+{
+    error_log("Mia POS example [$level]: callback refused: $reason");
+    echo "Invalid callback.\n"; // answer HTTP 400
+    exit;
+}
+
+/**
+ * Verifies the signature with the cached public key. The key is fetched only when there is none, it is a day
+ * old, or the signature does not match a key at least 5 minutes old (MIA POS may have changed it), so forged
+ * callbacks cannot make you call the API on every request.
+ */
+function verifyWithCachedKey(MiaPosSdk $sdk, $signString, $signature, $keyCacheFile)
+{
+    $cached = is_file($keyCacheFile) ? json_decode((string)file_get_contents($keyCacheFile), true) : null;
+    $age = is_array($cached) && isset($cached['key'], $cached['fetchedAt']) ? time() - (int)$cached['fetchedAt'] : null;
+    if ($age !== null && $age < KEY_MAX_AGE) {
+        try {
+            if ($sdk->verifySignatureWithKey($signString, $signature, $cached['key'])) {
+                return true;
+            }
+        } catch (ValidationException $e) {
+            // A broken cached key: fetch it again below if it is old enough
+        }
+        if ($age < KEY_MIN_REFETCH_AGE) {
+            return false;
+        }
+    }
+    $publicKey = $sdk->getPublicKey(); // ClientApiException: answer HTTP 503, MIA POS retries
+    $isValid = $sdk->verifySignatureWithKey($signString, $signature, $publicKey);
+    file_put_contents($keyCacheFile, json_encode(['key' => $publicKey, 'fetchedAt' => time()]), LOCK_EX);
+    return $isValid;
+}
+
 try {
     // Step 1: Initialize the SDK
     $sdk = MiaPosSdk::getInstance($baseUrl, $merchantId, $secretKey);
 
     // Step 2: Parse the input JSON
     $callbackData = json_decode($jsonInput, true);
-    if (json_last_error() !== JSON_ERROR_NONE) {
-        throw new Exception('Invalid JSON input: ' . json_last_error_msg());
+    if (!is_array($callbackData) || !isset($callbackData['result'], $callbackData['signature'])
+        || !is_array($callbackData['result']) || !is_string($callbackData['signature'])) {
+        refuseCallback('invalid JSON or missing result or signature');
+    }
+    $result = $callbackData['result'];
+
+    // Step 3: One key signs the callbacks of all merchants of the bank, so a valid signature does not prove
+    // the payment is yours. Check first that it is the payment you created for this order, on your terminal.
+    if (!isset($result['terminalId'], $result['paymentId']) || $result['terminalId'] !== $terminalId
+        || !is_string($result['paymentId']) || strtolower($result['paymentId']) !== strtolower($order['paymentId'])) {
+        refuseCallback('not the payment of this order on this terminal');
     }
 
-    $result = isset($callbackData['result']) ? $callbackData['result'] : null;
-    $signature = isset($callbackData['signature']) ? $callbackData['signature'] : null;
-
-    if (!$result || !$signature) {
-        throw new ValidationException('Missing result or signature in callback data.');
+    // Step 4: Form the signature string from the result. It throws ValidationException for a field MIA POS
+    // does not sign, a value with ';' or a missing required field. If MIA POS starts sending a new field, every
+    // callback fails here until you update the SDK: log it as an error, so that someone notices.
+    try {
+        $signString = $sdk->formSignStringByResult($result);
+    } catch (ValidationException $e) {
+        refuseCallback('result data not accepted (update the SDK if MIA POS added a field): ' . $e->getMessage(), 'error');
     }
 
-    // Step 3: Form the signature string from the result.
-    // Throws ValidationException for a field MIA POS does not sign, a value with ';' or a missing required field.
-    $signString = $sdk->formSignStringByResult($result);
-
-    // Step 4: Verify the signature (a ClientApiException here means the public key could not be fetched: answer HTTP 503)
-    if (!$sdk->verifySignature($signString, $signature)) {
-        echo "Signature verification: INVALID\n"; // answer HTTP 400
-        die;
+    // Step 5: Verify the signature with the cached key
+    if (!verifyWithCachedKey($sdk, $signString, $callbackData['signature'], $keyCacheFile)) {
+        refuseCallback('invalid signature');
     }
     echo "Signature verification: VALID\n";
 
-    // Step 5: One key signs the callbacks of all merchants of the bank, so a valid signature does not
-    // prove the payment is yours. It must be the payment you created for this order, on your terminal.
-    if (!isset($result['paymentId'], $result['terminalId'])
-        || strtolower($result['paymentId']) !== strtolower($order['paymentId'])
-        || $result['terminalId'] !== $terminalId) {
-        echo "Callback is not for this order's payment: ignored\n"; // answer HTTP 400, order unchanged
-        die;
-    }
-
-    if (!isset($result['status']) || $result['status'] !== 'SUCCESS') {
+    if ($result['status'] !== 'SUCCESS') {
         echo "Payment is not successful: nothing to ship\n";
         die;
     }
@@ -101,16 +143,19 @@ try {
         // Lock the order row first: the callback and the client's return can arrive at the same time
         echo "Payment confirmed: mark the order paid if it still waits for payment\n";
     } else {
-        echo "Payment not confirmed by the API: order unchanged\n"; // log it, answer HTTP 200
+        // Log it as an error and add a note for your staff: a payment MIA POS shows as successful is not applied
+        error_log('Mia POS example [error]: payment ' . $order['paymentId'] . ' not confirmed by the API, order unchanged');
+        echo "Payment not confirmed by the API: order unchanged\n"; // answer HTTP 200
     }
-} catch (ValidationException $e) {
-    // Invalid callback: answer HTTP 400. The message can quote the request, so it is not logged or echoed.
-    error_log('Mia POS example: callback refused: invalid result data');
-    echo "Invalid callback.\n";
 } catch (ClientApiException $e) {
     // API-related error: answer HTTP 503 so that MIA POS retries. The message can hold the API URL and
     // response: keep it in your log only.
     error_log('Mia POS example: API error: ' . $e->getMessage());
+    echo "The payment service is not available.\n";
+} catch (ValidationException $e) {
+    // The SDK is not configured, or the public key the API returned is missing or cannot be parsed: answer
+    // HTTP 503, MIA POS retries
+    error_log('Mia POS example: SDK error: ' . $e->getMessage());
     echo "The payment service is not available.\n";
 } catch (Exception $e) {
     // Other errors: answer HTTP 500
